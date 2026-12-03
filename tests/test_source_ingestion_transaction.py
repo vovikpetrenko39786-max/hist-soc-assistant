@@ -5,18 +5,23 @@ It must never be pointed at Railway or any shared database.
 """
 from __future__ import annotations
 
+from hashlib import sha256
 import io
 import os
 from pathlib import Path
+import subprocess
+import tarfile
 from types import SimpleNamespace
 import uuid
 
 import fitz
+import psycopg
+from psycopg import sql
 import pytest
 import pytest_asyncio
 from fastapi import UploadFile
 from sqlalchemy import select, text
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models  # noqa: F401 - register complete metadata
@@ -28,6 +33,8 @@ from app.models.entities import (
     SourcePage,
     SourceSection,
 )
+from app.schemas.retrieval import RetrievalRequest
+from app.services import embeddings, retrieval
 from app.services.source_ingestion import SourceIngestionError, SourceIngestionService
 
 
@@ -349,3 +356,110 @@ async def test_first_image_only_upload_still_waits_for_ocr(database, tmp_path):
         assert await session.scalar(select(SourceChunk.id).where(
             SourceChunk.source_id == source_id
         )) is None
+
+@pytest.mark.asyncio
+async def test_restored_textbook_matches_file_and_search_results(database, tmp_path, monkeypatch):
+    # Guard the source before opening any database or invoking a backup command.
+    raw_url = validated_test_database_url()
+    assert raw_url is not None
+    database_url = make_url(raw_url)
+    cli_url = URL.create(
+        "postgresql", username=database_url.username, host=database_url.host,
+        port=database_url.port, database=database_url.database,
+    )
+    provider = embeddings.HashEmbeddingProvider()
+    monkeypatch.setattr(embeddings, "get_embedding_provider", lambda: provider)
+    monkeypatch.setattr(retrieval, "get_embedding_provider", lambda: provider)
+
+    storage = tmp_path / "sources"
+    service = SourceIngestionService()
+    service.settings = SimpleNamespace(source_storage_dir=str(storage))
+    phrase = "The synthetic archive edition survives restoration."
+    with fitz.open() as document:
+        page = document.new_page()
+        page.insert_textbox((45, 50, 550, 780), (phrase + "\n") * 45, fontsize=10)
+        document.set_toc([[1, "Restore chapter", 1]])
+        pdf = document.tobytes()
+
+    async with database() as session:
+        schema = await session.scalar(text("SELECT current_schema()"))
+        source = Source(
+            title="Synthetic restore textbook",
+            source_key="restore-textbook",
+            source_type="textbook",
+            status="primary",
+            is_current=True,
+        )
+        session.add(source)
+        await session.commit()
+        source_id = source.id
+        await service.ingest_pdf(
+            session, source_id, UploadFile(filename="edition.pdf", file=io.BytesIO(pdf))
+        )
+        await embeddings.EmbeddingService().embed_source(session, source_id)
+        original_path = Path(source.file_path)
+        assert original_path.read_bytes() == pdf
+        request = RetrievalRequest(
+            query=phrase, mode="hybrid", source_id=source_id, strict_source=True
+        )
+        search = retrieval.RetrievalService()
+        before = (await search.retrieve(session, request))["hits"]
+        assert before
+        assert all(hit["page_pdf_start"] == 1 for hit in before)
+        assert any(hit["lexical_rank"] and hit["vector_rank"] for hit in before)
+
+    dump = tmp_path / "library.dump"
+    archive_path = tmp_path / "sources.tar.gz"
+    cli_env = {**os.environ, "PGPASSWORD": "ci_test"}
+    subprocess.run(
+        [
+            "pg_dump", "--dbname", cli_url.render_as_string(), "--schema", schema,
+            "--format=custom", "--no-owner", "--no-privileges", "--file", str(dump),
+        ],
+        check=True, timeout=30, env=cli_env,
+    )
+    with tarfile.open(archive_path, "w:gz") as archive:
+        archive.add(storage, arcname=storage.name)
+    storage.rename(tmp_path / "offline-original")
+    assert not original_path.exists()
+
+    restore_name = f"ingestion_restore_{uuid.uuid4().hex}"
+    restore_url = database_url.set(database=restore_name)
+    with psycopg.connect(
+        cli_url.render_as_string(), password="ci_test", autocommit=True
+    ) as maintenance:
+        maintenance.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(restore_name)))
+        try:
+            restored_cli_url = cli_url.set(database=restore_name)
+            with psycopg.connect(restored_cli_url.render_as_string(), password="ci_test") as restored:
+                restored.execute("CREATE EXTENSION vector")
+            subprocess.run(
+                [
+                    "pg_restore", "--dbname", restored_cli_url.render_as_string(),
+                    "--no-owner", "--no-privileges", "--exit-on-error", str(dump),
+                ],
+                check=True, timeout=30, env=cli_env,
+            )
+            with tarfile.open(archive_path, "r:gz") as archive:
+                archive.extractall(tmp_path, filter="data")
+
+            engine = create_async_engine(
+                restore_url, connect_args={"server_settings": {"search_path": f'"{schema}",public'}}
+            )
+            try:
+                restored_session = async_sessionmaker(engine)
+                async with restored_session() as session:
+                    restored_source = await session.get(Source, source_id)
+                    assert restored_source.file_path == str(original_path)
+                    assert sha256(original_path.read_bytes()).hexdigest() == restored_source.file_hash
+                    assert original_path.read_bytes() == pdf
+                    restored_page = await session.scalar(
+                        select(SourcePage).where(SourcePage.source_id == source_id)
+                    )
+                    assert phrase in restored_page.text
+                    after = (await search.retrieve(session, request))["hits"]
+                    assert after == before
+            finally:
+                await engine.dispose()
+        finally:
+            maintenance.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(restore_name)))
