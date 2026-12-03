@@ -148,6 +148,17 @@ class SourceIngestionService:
             if inspection.page_count == 0:
                 raise SourceIngestionError('PDF has no pages')
 
+            chunks = self.analyzer.make_chunks(inspection)
+            if had_active_file and not chunks:
+                previous_chunk_id = await session.scalar(
+                    select(SourceChunk.id).where(SourceChunk.source_id == source_id_value).limit(1)
+                )
+                if previous_chunk_id is not None:
+                    raise SourceIngestionError(
+                        'Replacement PDF has no searchable text. The current textbook was kept. '
+                        'Run OCR and try again.'
+                    )
+
             # Re-ingestion is replacement of extracted derivatives for this source.
             await session.execute(delete(SourceChunk).where(SourceChunk.source_id == source.id))
             await session.execute(delete(SourceSection).where(SourceSection.source_id == source.id))
@@ -187,7 +198,6 @@ class SourceIngestionService:
             run.sections_created = len(section_rows)
             failed_run_data['sections_created'] = len(section_rows)
 
-            chunks = self.analyzer.make_chunks(inspection)
             for chunk in chunks:
                 sec_row = section_rows.get(chunk.section_order_index) if chunk.section_order_index is not None else None
                 session.add(SourceChunk(

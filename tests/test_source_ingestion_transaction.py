@@ -177,12 +177,15 @@ async def test_failed_replacement_preserves_active_derivatives(database, tmp_pat
     service = SourceIngestionService()
     service.settings = SimpleNamespace(source_storage_dir=str(tmp_path / "sources"))
 
-    def fail_after_derivative_deletes(_inspection):
-        raise RuntimeError("synthetic chunking failure")
-
-    monkeypatch.setattr(service.analyzer, "make_chunks", fail_after_derivative_deletes)
     async with database() as session:
-        with pytest.raises(SourceIngestionError, match="synthetic chunking failure"):
+        execute = session.execute
+
+        async def fail_after_first_delete(statement):
+            await execute(statement)
+            raise RuntimeError("synthetic rebuild failure")
+
+        monkeypatch.setattr(session, "execute", fail_after_first_delete)
+        with pytest.raises(SourceIngestionError, match="synthetic rebuild failure"):
             await service.ingest_pdf(session, source_id, pdf_upload(), replace=True)
 
     async with database() as session:
@@ -207,7 +210,7 @@ async def test_failed_replacement_preserves_active_derivatives(database, tmp_pat
         assert failed_run is not None
         assert failed_run.status == "failed"
         assert failed_run.file_hash != source.file_hash
-        assert "synthetic chunking failure" in (failed_run.error_message or "")
+        assert "synthetic rebuild failure" in (failed_run.error_message or "")
 
 
 @pytest.mark.asyncio
@@ -278,3 +281,71 @@ async def test_successful_replacement_switches_all_derivatives(database, tmp_pat
         assert list(await session.scalars(
             select(SourceChunk.id).where(SourceChunk.source_id == source_id)
         ))
+
+
+def scan_without_text() -> UploadFile:
+    with fitz.open() as document:
+        page = document.new_page()
+        pixmap = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 32, 32), False)
+        pixmap.clear_with(255)
+        page.insert_image(page.rect, pixmap=pixmap)
+        return UploadFile(filename="scan.pdf", file=io.BytesIO(document.tobytes()))
+
+
+@pytest.mark.asyncio
+async def test_image_only_replacement_keeps_searchable_textbook(database, tmp_path):
+    async with database() as session:
+        source, page_id, section_id, chunk_id = await create_active_source(
+            session, tmp_path, "c"
+        )
+        source_id = source.id
+        old_hash, old_path = source.file_hash, source.file_path
+
+    service = SourceIngestionService()
+    service.settings = SimpleNamespace(source_storage_dir=str(tmp_path / "sources"))
+    async with database() as session:
+        with pytest.raises(SourceIngestionError, match="current textbook was kept"):
+            await service.ingest_pdf(session, source_id, scan_without_text(), replace=True)
+
+    async with database() as session:
+        source = await session.get(Source, source_id)
+        assert (source.file_hash, source.file_path) == (old_hash, old_path)
+        assert (source.availability_status, source.ingestion_status) == ("rag_ready", "rag_ready")
+        assert Path(old_path).read_bytes() == b"old source bytes"
+        assert await session.get(SourcePage, page_id) is not None
+        assert await session.get(SourceSection, section_id) is not None
+        assert (await session.get(SourceChunk, chunk_id)).text == "old chunk"
+        failed_run = await session.scalar(
+            select(SourceIngestionRun).where(SourceIngestionRun.source_id == source_id)
+        )
+        assert (failed_run.status, failed_run.needs_ocr) == ("failed", True)
+
+
+@pytest.mark.asyncio
+async def test_first_image_only_upload_still_waits_for_ocr(database, tmp_path):
+    async with database() as session:
+        source = Source(
+            source_key="first-scan",
+            title="New source",
+            source_type="textbook",
+            status="current",
+            availability_status="metadata_only",
+            ingestion_status="file_pending",
+            metadata_json={},
+        )
+        session.add(source)
+        await session.commit()
+        source_id = source.id
+
+    service = SourceIngestionService()
+    service.settings = SimpleNamespace(source_storage_dir=str(tmp_path / "sources"))
+    async with database() as session:
+        result = await service.ingest_pdf(session, source_id, scan_without_text())
+        assert (result["status"], result["needs_ocr"]) == ("needs_ocr", True)
+
+    async with database() as session:
+        source = await session.get(Source, source_id)
+        assert source.availability_status == "needs_ocr"
+        assert await session.scalar(select(SourceChunk.id).where(
+            SourceChunk.source_id == source_id
+        )) is None
