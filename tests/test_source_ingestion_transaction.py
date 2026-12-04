@@ -5,6 +5,7 @@ It must never be pointed at Railway or any shared database.
 """
 from __future__ import annotations
 
+import asyncio
 from hashlib import sha256
 import io
 import os
@@ -35,7 +36,11 @@ from app.models.entities import (
 )
 from app.schemas.retrieval import RetrievalRequest
 from app.services import embeddings, retrieval
-from app.services.source_ingestion import SourceIngestionError, SourceIngestionService
+from app.services.source_ingestion import (
+    DuplicateSourceFileError,
+    SourceIngestionError,
+    SourceIngestionService,
+)
 
 
 EXPECTED_URL = (
@@ -188,8 +193,10 @@ async def test_failed_replacement_preserves_active_derivatives(database, tmp_pat
         execute = session.execute
 
         async def fail_after_first_delete(statement):
-            await execute(statement)
-            raise RuntimeError("synthetic rebuild failure")
+            result = await execute(statement)
+            if statement.is_delete:
+                raise RuntimeError("synthetic rebuild failure")
+            return result
 
         monkeypatch.setattr(session, "execute", fail_after_first_delete)
         with pytest.raises(SourceIngestionError, match="synthetic rebuild failure"):
@@ -463,3 +470,124 @@ async def test_restored_textbook_matches_file_and_search_results(database, tmp_p
                 await engine.dispose()
         finally:
             maintenance.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(restore_name)))
+
+def wait_for_both_uploads(service, monkeypatch):
+    save = service._save_upload
+    both_staged = asyncio.Event()
+    staged_count = 0
+
+    async def stage_before_either_updates(upload, path):
+        nonlocal staged_count
+        result = await save(upload, path)
+        staged_count += 1
+        if staged_count == 2:
+            both_staged.set()
+        await asyncio.wait_for(both_staged.wait(), timeout=10)
+        return result
+
+    monkeypatch.setattr(service, "_save_upload", stage_before_either_updates)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace", [False, True])
+async def test_parallel_uploads_commit_consistent_source(database, tmp_path, monkeypatch, replace):
+    async with database() as session:
+        source = Source(
+            title="Synthetic concurrent textbook",
+            source_key="concurrent-textbook",
+            source_type="textbook",
+            status="primary",
+        )
+        session.add(source)
+        await session.commit()
+        source_id = source.id
+
+    service = SourceIngestionService()
+    service.settings = SimpleNamespace(source_storage_dir=str(tmp_path / "sources"))
+    wait_for_both_uploads(service, monkeypatch)
+    editions = {}
+    for label in ("alpine", "coastal"):
+        phrase = f"This synthetic textbook covers the {label} region."
+        with fitz.open() as document:
+            page = document.new_page()
+            page.insert_textbox((45, 50, 550, 780), (phrase + "\n") * 45, fontsize=10)
+            pdf = document.tobytes()
+        editions[label] = (phrase, pdf)
+
+    async def upload_edition(label):
+        async with database() as session:
+            upload = UploadFile(filename=f"{label}.pdf", file=io.BytesIO(editions[label][1]))
+            try:
+                return await service.ingest_pdf(session, source_id, upload, replace=replace)
+            except SourceIngestionError as exc:
+                return exc
+
+    async with asyncio.timeout(20):
+        results = await asyncio.gather(*(upload_edition(label) for label in editions))
+    successes = [r for r in results if isinstance(r, dict)]
+    errors = [r for r in results if isinstance(r, SourceIngestionError)]
+    if replace:
+        assert len(successes) == 2
+        assert not errors
+    else:
+        assert len(successes) == len(errors) == 1
+        assert "Source already has another file" in str(errors[0])
+
+    async with database() as session:
+        source = await session.get(Source, source_id)
+        assert source.file_hash in {r["file_hash"] for r in successes}
+        assert source.ingestion_status == "chunked_embedding_pending"
+        matching = [(phrase, pdf) for phrase, pdf in editions.values()
+                    if sha256(pdf).hexdigest() == source.file_hash]
+        assert len(matching) == 1
+        phrase, pdf = matching[0]
+        assert Path(source.file_path).read_bytes() == pdf
+        pages = list(await session.scalars(
+            select(SourcePage).where(SourcePage.source_id == source_id)
+        ))
+        chunks = list(await session.scalars(
+            select(SourceChunk).where(SourceChunk.source_id == source_id)
+        ))
+        assert len(pages) == 1 and phrase in pages[0].text
+        assert chunks and all(phrase in chunk.text for chunk in chunks)
+        assert all(
+            other not in chunk.text for other, _ in editions.values()
+            if other != phrase for chunk in chunks
+        )
+        assert not list(Path(source.file_path).parent.glob(".upload-*.tmp"))
+
+@pytest.mark.asyncio
+async def test_parallel_identical_uploads_do_not_create_two_active_copies(
+    database, tmp_path, monkeypatch
+):
+    async with database() as session:
+        sources = [
+            Source(title=f"Synthetic card {index}", source_type="textbook", status="primary")
+            for index in range(2)
+        ]
+        session.add_all(sources)
+        await session.commit()
+        source_ids = [source.id for source in sources]
+
+    service = SourceIngestionService()
+    service.settings = SimpleNamespace(source_storage_dir=str(tmp_path / "sources"))
+    wait_for_both_uploads(service, monkeypatch)
+    pdf = pdf_upload().file.read()
+
+    async def upload_copy(source_id):
+        async with database() as session:
+            upload = UploadFile(filename="same.pdf", file=io.BytesIO(pdf))
+            try:
+                return await service.ingest_pdf(session, source_id, upload)
+            except DuplicateSourceFileError as exc:
+                return exc
+
+    async with asyncio.timeout(20):
+        results = await asyncio.gather(*(upload_copy(source_id) for source_id in source_ids))
+    successes = [r for r in results if isinstance(r, dict)]
+    duplicates = [r for r in results if isinstance(r, DuplicateSourceFileError)]
+    assert len(successes) == len(duplicates) == 1
+    async with database() as session:
+        stored = list(await session.scalars(select(Source).where(Source.file_hash.is_not(None))))
+        assert len(stored) == 1 and str(stored[0].id) == successes[0]["source_id"]
+        assert Path(stored[0].file_path).read_bytes() == pdf
+    assert not list((tmp_path / "sources").rglob(".upload-*.tmp"))

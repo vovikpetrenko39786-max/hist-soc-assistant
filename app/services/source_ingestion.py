@@ -7,7 +7,7 @@ import re
 import uuid
 
 from fastapi import UploadFile
-from sqlalchemy import delete, select
+from sqlalchemy import BigInteger, delete, func, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -64,6 +64,15 @@ class SourceIngestionService:
         await upload.seek(0)
         return h.hexdigest(), total
 
+    @staticmethod
+    async def _lock_source(session: AsyncSession, source_id: uuid.UUID) -> Source | None:
+        return await session.scalar(
+            select(Source)
+            .where(Source.id == source_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
     async def ingest_pdf(
         self,
         session: AsyncSession,
@@ -85,6 +94,19 @@ class SourceIngestionService:
         temp_path = source_dir / f'.upload-{uuid.uuid4().hex}.tmp'
         try:
             file_hash, size_bytes = await self._save_upload(upload, temp_path)
+
+            # Serialize matching content across cards, then uploads to the same
+            # card. A hash-key collision only serializes unrelated uploads; the
+            # duplicate check below still compares the full SHA-256.
+            digest_lock = int.from_bytes(bytes.fromhex(file_hash)[:8], "big", signed=True)
+            await session.execute(select(func.pg_advisory_xact_lock(
+                literal(digest_lock, type_=BigInteger())
+            )))
+            # The upload can be slow. Lock only once it is staged, then reload
+            # the row: another transaction may have uploaded an edition meanwhile.
+            source = await self._lock_source(session, source_id)
+            if source is None:
+                raise SourceIngestionError('Source not found')
 
             duplicate = await session.scalar(
                 select(Source).where(Source.file_hash == file_hash, Source.id != source.id)
@@ -261,11 +283,15 @@ class SourceIngestionService:
                 completed_at=datetime.now(timezone.utc),
             )
             try:
-                current_source = await session.get(Source, source_id_value)
-                if current_source is not None and not had_active_file:
-                    current_source.ingestion_status = 'failed'
-                session.add(failed_run)
-                await session.commit()
+                current_source = await self._lock_source(session, source_id_value)
+                if current_source is None:
+                    await session.rollback()
+                else:
+                    # An overlapping upload can have committed since our rollback.
+                    if not (current_source.file_path or current_source.file_hash):
+                        current_source.ingestion_status = 'failed'
+                    session.add(failed_run)
+                    await session.commit()
             except Exception:
                 # Preserving the previous source/index is more important than
                 # masking the original failure with an audit-write failure.
