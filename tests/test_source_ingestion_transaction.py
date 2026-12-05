@@ -20,12 +20,13 @@ import psycopg
 from psycopg import sql
 import pytest
 import pytest_asyncio
-from fastapi import UploadFile
+from fastapi import HTTPException, UploadFile
 from sqlalchemy import select, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models  # noqa: F401 - register complete metadata
+from app.api.routes import retrieval as retrieval_routes
 from app.db.base import Base
 from app.models.entities import (
     Source,
@@ -591,3 +592,93 @@ async def test_parallel_identical_uploads_do_not_create_two_active_copies(
         assert len(stored) == 1 and str(stored[0].id) == successes[0]["source_id"]
         assert Path(stored[0].file_path).read_bytes() == pdf
     assert not list((tmp_path / "sources").rglob(".upload-*.tmp"))
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_pdf", [False, True])
+async def test_indexing_cannot_publish_after_pdf_replacement(database, tmp_path, monkeypatch, same_pdf):
+    service = SourceIngestionService()
+    service.settings = SimpleNamespace(source_storage_dir=str(tmp_path / "sources"))
+    provider = embeddings.HashEmbeddingProvider()
+    monkeypatch.setattr(embeddings, "get_embedding_provider", lambda: provider)
+    monkeypatch.setattr(retrieval, "get_embedding_provider", lambda: provider)
+
+    def edition(phrase):
+        with fitz.open() as document:
+            page = document.new_page()
+            page.insert_textbox((45, 50, 550, 780), (phrase + "\n") * 45, fontsize=10)
+            return document.tobytes()
+
+    old_text = "The old synthetic edition explains coastal towns."
+    new_text = old_text if same_pdf else "The new synthetic edition explains alpine towns."
+    old_pdf = edition(old_text)
+    new_pdf = old_pdf if same_pdf else edition(new_text)
+
+    async with database() as session:
+        source = Source(
+            title="Synthetic revision textbook", source_key="index-revision",
+            source_type="textbook", status="primary",
+        )
+        session.add(source)
+        await session.commit()
+        source_id = source.id
+        await service.ingest_pdf(
+            session, source_id, UploadFile(filename="edition.pdf", file=io.BytesIO(old_pdf))
+        )
+        await embeddings.EmbeddingService().embed_source(session, source_id)
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class PausedProvider(embeddings.HashEmbeddingProvider):
+        async def embed_documents(self, texts):
+            started.set()
+            await asyncio.wait_for(release.wait(), timeout=12)
+            return await super().embed_documents(texts)
+
+    slow = PausedProvider(model="old-run")
+    monkeypatch.setattr(embeddings, "get_embedding_provider", lambda: slow)
+
+    async def index_old_revision():
+        async with database() as session:
+            return await retrieval_routes.embed_source(source_id, force=True, session=session)
+
+    task = asyncio.create_task(index_old_revision())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=8)
+        async with asyncio.timeout(8):
+            async with database() as session:
+                await service.ingest_pdf(
+                    session, source_id,
+                    UploadFile(filename="edition.pdf", file=io.BytesIO(new_pdf)), replace=True
+                )
+        release.set()
+        with pytest.raises(HTTPException) as error:
+            await asyncio.wait_for(task, timeout=8)
+        assert error.value.status_code == 409
+        assert "Retry indexing" in error.value.detail
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async with database() as session:
+        source = await session.get(Source, source_id)
+        assert source.file_hash == sha256(new_pdf).hexdigest()
+        assert source.ingestion_status == "chunked_embedding_pending"
+        assert "embedding_model" not in source.metadata_json
+        chunks = (await session.scalars(
+            select(SourceChunk).where(SourceChunk.source_id == source_id)
+        )).all()
+        assert chunks and all(c.embedding is None and c.embedding_status == "pending" for c in chunks)
+
+    monkeypatch.setattr(embeddings, "get_embedding_provider", lambda: provider)
+    async with database() as session:
+        result = await retrieval_routes.embed_source(source_id, force=False, session=session)
+        assert result["chunks_ready"] == result["chunks_total"] > 0
+        search = retrieval.RetrievalService()
+        hit = (await search.retrieve(session, RetrievalRequest(
+            query=new_text, mode="hybrid", source_id=source_id, strict_source=True
+        )))["hits"][0]
+        assert new_text in hit["snippet"] and hit["vector_rank"]
+        if not same_pdf:
+            assert old_text not in hit["snippet"]

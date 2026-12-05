@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import Protocol
 
 import httpx
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -21,6 +21,10 @@ _TOKEN_RE = re.compile(r"[\wа-яё]+", re.IGNORECASE | re.UNICODE)
 
 class EmbeddingError(RuntimeError):
     pass
+
+
+class EmbeddingRevisionChanged(EmbeddingError):
+    """The indexed version was replaced while vectors were being prepared."""
 
 
 class EmbeddingProvider(Protocol):
@@ -157,81 +161,111 @@ class EmbeddingRunResult:
 
 
 class EmbeddingService:
+    @staticmethod
+    async def _lock_source(session: AsyncSession, source_id: uuid.UUID) -> Source | None:
+        return await session.scalar(
+            select(Source).where(Source.id == source_id).with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+    @staticmethod
+    def _ready(chunk: SourceChunk, provider: EmbeddingProvider) -> bool:
+        return (
+            chunk.embedding_status == "ready"
+            and chunk.embedding_model == provider.model
+            and chunk.embedding_dim == provider.dim
+            and chunk.embedding is not None
+        )
+
     async def embed_source(
         self,
         session: AsyncSession,
         source_id: uuid.UUID,
         force: bool = False,
     ) -> dict:
-        source = await session.scalar(select(Source).where(Source.id == source_id))
-        if source is None:
-            raise EmbeddingError("Source not found")
-        if source.ingestion_status in {"needs_ocr", "failed", None}:
-            raise EmbeddingError(
-                f"Source is not ready for embeddings: ingestion_status={source.ingestion_status}"
-            )
-
         provider = get_embedding_provider()
-        stmt = select(SourceChunk).where(SourceChunk.source_id == source_id).order_by(SourceChunk.chunk_index)
-        if not force:
-            stmt = stmt.where(SourceChunk.embedding_status != "ready")
-        chunks = list((await session.execute(stmt)).scalars().all())
+        stmt = (
+            select(SourceChunk).where(SourceChunk.source_id == source_id)
+            .order_by(SourceChunk.chunk_index, SourceChunk.id)
+            .execution_options(populate_existing=True)
+        )
 
-        total = await session.scalar(
-            select(func.count(SourceChunk.id)).where(SourceChunk.source_id == source_id)
-        ) or 0
+        # Capture one coherent revision under the same row lock as PDF ingestion.
+        # Release it before calling the embedding provider.
+        try:
+            source = await self._lock_source(session, source_id)
+            if source is None:
+                raise EmbeddingError("Source not found")
+            if source.ingestion_status in {"needs_ocr", "failed", None}:
+                raise EmbeddingError(
+                    f"Source is not ready for embeddings: ingestion_status={source.ingestion_status}"
+                )
+            chunks = (await session.scalars(stmt)).all()
+            revision = (source.file_hash, source.ingested_at, tuple(chunk.id for chunk in chunks))
+            pending = [
+                (chunk.id, chunk.text) for chunk in chunks
+                if force or not self._ready(chunk, provider)
+            ]
+        finally:
+            # Snapshot only: callers commit ingestion before starting indexing.
+            await session.rollback()
 
-        embedded_count = 0
+        prepared = {}
         batch_size = max(1, settings.embedding_batch_size)
-        for start in range(0, len(chunks), batch_size):
-            batch = chunks[start:start + batch_size]
-            vectors = await provider.embed_documents([chunk.text for chunk in batch])
+        for start in range(0, len(pending), batch_size):
+            batch = pending[start:start + batch_size]
+            vectors = await provider.embed_documents([chunk_text for _, chunk_text in batch])
             if len(vectors) != len(batch):
                 raise EmbeddingError("Embedding provider returned wrong batch size")
-            now = datetime.now(timezone.utc)
-            for chunk, vector in zip(batch, vectors):
+            for (chunk_id, _), vector in zip(batch, vectors):
                 if len(vector) != provider.dim:
-                    raise EmbeddingError(f"Embedding dimension mismatch for chunk {chunk.id}")
-                chunk.embedding = vector
+                    raise EmbeddingError(f"Embedding dimension mismatch for chunk {chunk_id}")
+                prepared[chunk_id] = vector
+
+        # Serialize writes with ingestion. Never write vectors, metadata, or
+        # readiness for a revision that has been replaced in the meantime.
+        async with session.begin():
+            source = await self._lock_source(session, source_id)
+            if source is None:
+                raise EmbeddingRevisionChanged("Textbook changed during indexing. Retry indexing.")
+            chunks = (await session.scalars(stmt)).all()
+            if revision != (source.file_hash, source.ingested_at, tuple(chunk.id for chunk in chunks)):
+                raise EmbeddingRevisionChanged("Textbook changed during indexing. Retry indexing.")
+
+            now = datetime.now(timezone.utc)
+            embedded_count = 0
+            for chunk in chunks:
+                if chunk.id not in prepared or (not force and self._ready(chunk, provider)):
+                    continue
+                chunk.embedding = prepared[chunk.id]
                 chunk.embedding_status = "ready"
                 chunk.embedding_model = provider.model
                 chunk.embedding_dim = provider.dim
                 chunk.embedded_at = now
                 embedded_count += 1
-
-        await session.flush()
-        ready_count = await session.scalar(
-            select(func.count(SourceChunk.id)).where(
-                SourceChunk.source_id == source_id,
-                SourceChunk.embedding_status == "ready",
+            ready_count = sum(self._ready(chunk, provider) for chunk in chunks)
+            if chunks and ready_count == len(chunks):
+                status = "rag_ready" if provider.production_quality else "rag_ready_dev"
+            else:
+                status = "embedding_partial"
+            source.availability_status = source.ingestion_status = status
+            source.metadata_json = {
+                **(source.metadata_json or {}),
+                "embedding_provider": provider.name,
+                "embedding_model": provider.model,
+                "embedding_dim": provider.dim,
+                "embedding_production_quality": provider.production_quality,
+            }
+            result = EmbeddingRunResult(
+                source_id=str(source.id),
+                source_key=source.source_key,
+                provider=provider.name,
+                model=provider.model,
+                dim=provider.dim,
+                chunks_total=len(chunks),
+                chunks_embedded=embedded_count,
+                chunks_ready=ready_count,
+                source_status=status,
+                production_quality=provider.production_quality,
             )
-        ) or 0
-
-        if total and ready_count == total:
-            source.availability_status = "rag_ready" if provider.production_quality else "rag_ready_dev"
-            source.ingestion_status = "rag_ready" if provider.production_quality else "rag_ready_dev"
-        else:
-            source.availability_status = "embedding_partial"
-            source.ingestion_status = "embedding_partial"
-
-        source.metadata_json = {
-            **(source.metadata_json or {}),
-            "embedding_provider": provider.name,
-            "embedding_model": provider.model,
-            "embedding_dim": provider.dim,
-            "embedding_production_quality": provider.production_quality,
-        }
-        await session.commit()
-
-        return EmbeddingRunResult(
-            source_id=str(source.id),
-            source_key=source.source_key,
-            provider=provider.name,
-            model=provider.model,
-            dim=provider.dim,
-            chunks_total=int(total),
-            chunks_embedded=embedded_count,
-            chunks_ready=int(ready_count),
-            source_status=source.ingestion_status or "unknown",
-            production_quality=provider.production_quality,
-        ).__dict__
+        return result.__dict__

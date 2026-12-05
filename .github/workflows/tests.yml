@@ -63,7 +63,10 @@ jobs:
       - name: Static correctness checks
         run: >-
           python -m ruff check --select E9,F
+          app/api/routes/admin_library.py
           app/api/routes/outputs.py
+          app/api/routes/retrieval.py
+          app/services/embeddings.py
           app/services/export_integrity.py
           app/services/natural_language_workflow.py
           app/services/output_service.py

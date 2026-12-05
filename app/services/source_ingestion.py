@@ -247,8 +247,12 @@ class SourceIngestionService:
             source.has_text_layer = inspection.has_text_layer
             source.text_char_count = inspection.text_char_count
             source.ingested_at = datetime.now(timezone.utc)
+            metadata = dict(source.metadata_json or {})
+            for key in ('embedding_provider', 'embedding_model', 'embedding_dim',
+                        'embedding_production_quality'):
+                metadata.pop(key, None)
             source.metadata_json = {
-                **(source.metadata_json or {}),
+                **metadata,
                 'pdf_metadata': inspection.metadata,
                 'pages_with_text': inspection.pages_with_text,
                 'ingestion_version': 'v0.7',

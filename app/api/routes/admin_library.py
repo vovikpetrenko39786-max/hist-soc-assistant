@@ -80,22 +80,23 @@ async def add_book(
     await session.commit()
     await session.refresh(source)
 
+    source_id = source.id
     try:
-        ingested = await ingestion.ingest_pdf(session, source.id, file, replace=False)
+        ingested = await ingestion.ingest_pdf(session, source_id, file, replace=False)
     except SourceIngestionError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     embed_result = None
     if auto_embed and not ingested.get("needs_ocr"):
         try:
-            embed_result = await embeddings.embed_source(session, source.id)
+            embed_result = await embeddings.embed_source(session, source_id)
         except EmbeddingError as exc:
             embed_result = {"warning": str(exc)}
 
     return {
-        "source_id": str(source.id),
-        "source_key": source.source_key,
-        "title": source.title,
+        "source_id": str(source_id),
+        "source_key": ingested["source_key"],
+        "title": ingested["title"],
         "ingestion": ingested,
         "embedding": embed_result,
         "bot_restart_required": False,

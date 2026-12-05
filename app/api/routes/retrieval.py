@@ -5,7 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_session
 from app.schemas.retrieval import RetrievalRequest, RetrievalResponse, SourceEmbeddingOut
-from app.services.embeddings import EmbeddingError, EmbeddingService
+from app.services.embeddings import EmbeddingError, EmbeddingRevisionChanged, EmbeddingService
 from app.services.retrieval import RetrievalError, RetrievalService
 
 router = APIRouter(prefix="/retrieval", tags=["retrieval"])
@@ -29,6 +29,8 @@ async def embed_source(
 ):
     try:
         return await embedding_service.embed_source(session, source_id, force=force)
+    except EmbeddingRevisionChanged as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except EmbeddingError as exc:
         status = 404 if str(exc) == "Source not found" else 400
         raise HTTPException(status_code=status, detail=str(exc)) from exc
