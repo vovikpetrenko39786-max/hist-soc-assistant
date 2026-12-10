@@ -84,3 +84,28 @@ sessions = Table(
 )
 Index("ix_sessions_membership", sessions.c.tenant_id, sessions.c.user_id)
 Index("ix_sessions_user", sessions.c.user_id)
+
+tenant_role_assignments = Table(
+    "tenant_role_assignments",
+    identity_metadata,
+    Column("id", Uuid, primary_key=True),
+    Column(
+        "membership_id",
+        Uuid,
+        ForeignKey("tenant_memberships.id", ondelete="RESTRICT"),
+        nullable=False,
+    ),
+    Column("role", String(20), nullable=False),
+    Column("granted_at", DateTime(timezone=True), nullable=False),
+    Column("revoked_at", DateTime(timezone=True)),
+    CheckConstraint("role IN ('teacher','tenant_admin')", name="ck_tenant_role"),
+    CheckConstraint("revoked_at IS NULL OR revoked_at >= granted_at", name="ck_role_revocation"),
+)
+Index(
+    "uq_current_membership_role",
+    tenant_role_assignments.c.membership_id,
+    tenant_role_assignments.c.role,
+    unique=True,
+    sqlite_where=tenant_role_assignments.c.revoked_at.is_(None),
+    postgresql_where=tenant_role_assignments.c.revoked_at.is_(None),
+)
