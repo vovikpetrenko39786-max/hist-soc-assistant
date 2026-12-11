@@ -6,8 +6,22 @@ from hashlib import sha256
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import create_engine, event, inspect, select
-from sqlalchemy.exc import IntegrityError
+from fastapi import FastAPI, HTTPException, Request, Response
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import (
+    Column,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    Uuid,
+    and_,
+    create_engine,
+    event,
+    inspect,
+    select,
+)
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app.models.identity_storage_prototype import (
     identity_metadata,
@@ -18,6 +32,7 @@ from app.models.identity_storage_prototype import (
     users,
 )
 from app.services.identity_authorization_prototype import (
+    current_session_roles,
     lookup_stored_principal,
     revoke_tenant_role,
 )
@@ -299,3 +314,167 @@ def test_rollback_restores_role_and_account_version_together(storage):
         transaction.rollback()
     assert resolve(storage).tenant_roles == {"teacher"}
     assert storage.scalar(select(users.c.authz_version).where(users.c.id == USER_A)) == 1
+
+
+STORED_ROUTE = "/_test/stored-identity/drafts"
+FIXTURE_COOKIE = "test_stored_session"
+PRIVATE_HEADERS = {"Cache-Control": "private, no-store"}
+
+
+@pytest.fixture
+def stored_route(storage):
+    """Compose the prototype query with an ownership restriction in an ASGI-only app."""
+    drafts = Table(
+        "fixture_drafts",
+        MetaData(),
+        Column("id", Integer, primary_key=True),
+        Column("tenant_id", Uuid, nullable=False),
+        Column("owner_user_id", Uuid, nullable=False),
+        Column("title", String, nullable=False),
+    )
+    drafts.create(storage)
+    storage.execute(
+        drafts.insert(),
+        [
+            {"id": 1, "tenant_id": TENANT_A, "owner_user_id": USER_A, "title": "Урок A"},
+            {"id": 2, "tenant_id": TENANT_B, "owner_user_id": USER_B, "title": "Урок B"},
+            {"id": 3, "tenant_id": TENANT_A, "owner_user_id": USER_B, "title": "Другой автор"},
+            {"id": 4, "tenant_id": TENANT_B, "owner_user_id": USER_A, "title": "Другой кабинет"},
+        ],
+    )
+    for member in [MEMBER_A, MEMBER_B]:
+        grant_role(storage, member=member)
+    add_session(storage)
+    add_session(storage, user=USER_B, tenant=TENANT_B, label=b"synthetic B")
+    app = FastAPI()
+
+    @app.get(STORED_ROUTE)
+    async def own_drafts(request: Request, response: Response):
+        credential = request.cookies.get(FIXTURE_COOKIE)
+        if not credential:
+            raise HTTPException(401, headers=PRIVATE_HEADERS)
+        actor = current_session_roles(
+            token_digest=sha256(credential.encode()).digest(), now=NOW
+        ).subquery()
+        # A non-teacher cannot fetch draft rows. The left join still distinguishes
+        # an authorized teacher with no drafts from a request with no access.
+        statement = (
+            select(actor.c.role, drafts.c.title)
+            .select_from(
+                actor.outerjoin(
+                    drafts,
+                    and_(
+                        actor.c.role == "teacher",
+                        drafts.c.tenant_id == actor.c.tenant_id,
+                        drafts.c.owner_user_id == actor.c.user_id,
+                    ),
+                )
+            )
+            .order_by(drafts.c.id)
+        )
+        try:
+            rows = storage.execute(statement).all()
+        except SQLAlchemyError:
+            raise HTTPException(503, headers=PRIVATE_HEADERS) from None
+        if not rows:
+            raise HTTPException(401, headers=PRIVATE_HEADERS)
+        if not any(row.role == "teacher" for row in rows):
+            raise HTTPException(403, headers=PRIVATE_HEADERS)
+        response.headers.update(PRIVATE_HEADERS)
+        return [row.title for row in rows if row.title is not None]
+
+    return app, drafts
+
+
+def stored_client(stored_route, label=None):
+    return AsyncClient(
+        transport=ASGITransport(app=stored_route[0]),
+        base_url="https://test.invalid",
+        cookies={FIXTURE_COOKIE: label} if label else None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_stored_route_two_cabinets_and_empty_results(stored_route, storage):
+    async with (
+        stored_client(stored_route, "synthetic A") as a,
+        stored_client(stored_route, "synthetic B") as b,
+    ):
+        for client, expected in [(a, ["Урок A"]), (b, ["Урок B"]), (a, ["Урок A"])]:
+            result = await client.get(STORED_ROUTE)
+            assert result.status_code == 200 and result.json() == expected
+            assert result.headers["cache-control"] == "private, no-store"
+        drafts = stored_route[1]
+        storage.execute(drafts.delete().where(drafts.c.id == 1))
+        empty = await a.get(STORED_ROUTE)
+        assert empty.status_code == 200 and empty.json() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["account", "cabinet", "role", "session"])
+async def test_stored_route_observes_next_request_after_change(stored_route, storage, change):
+    async with (
+        stored_client(stored_route, "synthetic A") as a,
+        stored_client(stored_route, "synthetic B") as b,
+    ):
+        assert (await a.get(STORED_ROUTE)).json() == ["Урок A"]
+        if change == "role":
+            role_id = storage.scalar(
+                select(tenant_role_assignments.c.id).where(
+                    tenant_role_assignments.c.membership_id == MEMBER_A
+                )
+            )
+            assert revoke_tenant_role(storage, assignment_id=role_id, now=NOW)
+            grant_role(storage)
+        elif change == "account":
+            storage.execute(users.update().where(users.c.id == USER_A).values(status="suspended"))
+        elif change == "cabinet":
+            storage.execute(
+                tenants.update().where(tenants.c.id == TENANT_A).values(status="disabled")
+            )
+        else:
+            storage.execute(
+                sessions.update().where(sessions.c.user_id == USER_A).values(revoked_at=NOW)
+            )
+        blocked = await a.get(STORED_ROUTE)
+        assert blocked.status_code == 401
+        assert blocked.headers["cache-control"] == "private, no-store"
+        assert (await b.get(STORED_ROUTE)).json() == ["Урок B"]
+
+
+@pytest.mark.asyncio
+async def test_stored_route_admin_is_not_implicit_teacher(stored_route, storage):
+    grant_role(storage, role="tenant_admin")
+    role = storage.scalar(
+        select(tenant_role_assignments.c.id).where(
+            tenant_role_assignments.c.membership_id == MEMBER_A,
+            tenant_role_assignments.c.role == "teacher",
+        )
+    )
+    assert revoke_tenant_role(storage, assignment_id=role, now=NOW)
+    add_session(storage, label=b"admin only", authz_version=2)
+    async with stored_client(stored_route, "admin only") as client:
+        rejected = await client.get(STORED_ROUTE)
+    assert rejected.status_code == 403
+    assert rejected.headers["cache-control"] == "private, no-store"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label", [None, "not issued"])
+async def test_stored_route_needs_active_stored_session(stored_route, label):
+    async with stored_client(stored_route, label) as client:
+        rejected = await client.get(STORED_ROUTE)
+    assert rejected.status_code == 401
+    assert rejected.headers["cache-control"] == "private, no-store"
+
+
+@pytest.mark.asyncio
+async def test_stored_route_does_not_send_data_if_database_query_fails(stored_route, storage):
+    with storage.begin_nested() as failed_statement:
+        stored_route[1].drop(storage)
+        async with stored_client(stored_route, "synthetic A") as client:
+            failed = await client.get(STORED_ROUTE)
+        failed_statement.rollback()
+    assert failed.status_code == 503
+    assert failed.json() == {"detail": "Service Unavailable"}
+    assert failed.headers["cache-control"] == "private, no-store"
