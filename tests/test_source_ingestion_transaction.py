@@ -512,6 +512,19 @@ async def test_restored_textbook_matches_file_and_search_results(database, tmp_p
         assert all(hit["page_pdf_start"] == 1 for hit in before)
         assert any(hit["lexical_rank"] and hit["vector_rank"] for hit in before)
 
+    # Back up both editions at the boundary between upload and publication.
+    new_phrase = "The replacement contains a chapter about medieval cities."
+    with fitz.open() as document:
+        page = document.new_page()
+        page.insert_textbox((45, 50, 550, 780), (new_phrase + "\n") * 40, fontsize=10)
+        candidate = document.tobytes()
+    async with database() as session:
+        pending = await service.ingest_pdf(
+            session, source_id, UploadFile(filename="edition.pdf", file=io.BytesIO(candidate)),
+            replace=True,
+        )
+        assert pending["status"] == "replacement_pending"
+
     dump = tmp_path / "library.dump"
     archive_path = tmp_path / "sources.tar.gz"
     cli_env = {**os.environ, "PGPASSWORD": "ci_test"}
@@ -563,6 +576,22 @@ async def test_restored_textbook_matches_file_and_search_results(database, tmp_p
                     assert phrase in restored_page.text
                     after = (await search.retrieve(session, request))["hits"]
                     assert after == before
+                    state = await service.status(session, source_id)
+                    assert state["pending_run_id"] == pending["run_id"]
+                    await embeddings.EmbeddingService().embed_source(
+                        session, source_id, replacement_run_id=uuid.UUID(pending["run_id"]),
+                    )
+
+                async with restored_session() as session:
+                    state = await service.status(session, source_id)
+                    assert state["pending_run_id"] is None
+                    assert state["file_hash"] == sha256(candidate).hexdigest()
+                    assert Path(state["file_path"]).read_bytes() == candidate
+                    assert original_path.read_bytes() == pdf
+                    updated = request.model_copy(update={"query": new_phrase})
+                    hits = (await search.retrieve(session, updated))["hits"]
+                    assert hits and all(new_phrase in h["snippet"] for h in hits)
+                    assert hits[0]["lexical_rank"] and hits[0]["vector_rank"]
             finally:
                 await engine.dispose()
         finally:
