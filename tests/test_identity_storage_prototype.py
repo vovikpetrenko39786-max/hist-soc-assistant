@@ -33,8 +33,10 @@ from app.models.identity_storage_prototype import (
 )
 from app.services.identity_authorization_prototype import (
     current_session_roles,
+    grant_tenant_role,
     lookup_stored_principal,
     revoke_tenant_role,
+    set_account_suspended,
 )
 
 USER_A, USER_B, TENANT_A, TENANT_B, MEMBER_A, MEMBER_B = (UUID(int=n) for n in range(1, 7))
@@ -478,3 +480,93 @@ async def test_stored_route_does_not_send_data_if_database_query_fails(stored_ro
     assert failed.status_code == 503
     assert failed.json() == {"detail": "Service Unavailable"}
     assert failed.headers["cache-control"] == "private, no-store"
+
+
+def test_new_role_never_elevates_an_earlier_session(storage):
+    grant_role(storage)
+    add_session(storage)
+    grant_role(storage, member=MEMBER_B)
+    add_session(storage, user=USER_B, tenant=TENANT_B, label=b"synthetic B")
+    assert resolve(storage).tenant_roles == {"teacher"}
+
+    assignment_id = grant_tenant_role(storage, membership_id=MEMBER_A, role="tenant_admin", now=NOW)
+    assert assignment_id is not None
+    assert resolve(storage) is None
+    assert resolve(storage, label=b"synthetic B").tenant_roles == {"teacher"}
+    assert grant_tenant_role(storage, membership_id=MEMBER_A, role="tenant_admin", now=NOW) is None
+
+    add_session(storage, label=b"fresh after grant", authz_version=2)
+    assert resolve(storage, label=b"fresh after grant").tenant_roles == {"teacher", "tenant_admin"}
+
+
+@pytest.mark.parametrize(
+    ("table", "row_id", "state"),
+    [
+        (users, USER_A, "suspended"),
+        (tenants, TENANT_A, "disabled"),
+        (tenant_memberships, MEMBER_A, "revoked"),
+    ],
+    ids=["account", "cabinet", "membership"],
+)
+def test_role_grant_requires_the_active_cabinet_relationship(storage, table, row_id, state):
+    storage.execute(table.update().where(table.c.id == row_id).values(status=state))
+    assert grant_tenant_role(storage, membership_id=MEMBER_A, role="teacher", now=NOW) is None
+    assert storage.scalar(select(tenant_role_assignments.c.id)) is None
+    assert storage.scalar(select(users.c.authz_version).where(users.c.id == USER_A)) == 1
+
+
+def test_grant_and_version_bump_roll_back_together(storage):
+    grant_role(storage)
+    add_session(storage)
+    with storage.begin_nested() as transaction:
+        assert grant_tenant_role(storage, membership_id=MEMBER_A, role="tenant_admin", now=NOW)
+        assert resolve(storage) is None
+        transaction.rollback()
+    assert resolve(storage).tenant_roles == {"teacher"}
+
+
+def test_explicit_regrant_keeps_the_revocation_record(storage):
+    assignment = grant_tenant_role(storage, membership_id=MEMBER_A, role="teacher", now=NOW)
+    add_session(storage, authz_version=2)
+    assert resolve(storage)
+    assert revoke_tenant_role(storage, assignment_id=assignment, now=NOW)
+    regrant = grant_tenant_role(storage, membership_id=MEMBER_A, role="teacher", now=NOW)
+    assert regrant is not None and regrant != assignment
+    assert (
+        storage.scalar(
+            select(tenant_role_assignments.c.revoked_at).where(
+                tenant_role_assignments.c.id == assignment
+            )
+        )
+        is not None
+    )
+    assert resolve(storage) is None
+    add_session(storage, label=b"after regrant", authz_version=4)
+    assert resolve(storage, label=b"after regrant").tenant_roles == {"teacher"}
+
+
+@pytest.mark.parametrize("state", ["invited", "disabled"])
+def test_suspend_switch_cannot_enable_other_account_states(storage, state):
+    storage.execute(users.update().where(users.c.id == USER_A).values(status=state))
+    assert not set_account_suspended(storage, user_id=USER_A, suspended=False)
+    assert not set_account_suspended(storage, user_id=USER_A, suspended=True)
+    assert storage.scalar(select(users.c.status).where(users.c.id == USER_A)) == state
+
+
+@pytest.mark.asyncio
+async def test_stored_route_old_session_stays_closed_after_reactivation(stored_route, storage):
+    async with (
+        stored_client(stored_route, "synthetic A") as a,
+        stored_client(stored_route, "synthetic B") as b,
+        stored_client(stored_route, "fresh A") as fresh,
+    ):
+        assert (await a.get(STORED_ROUTE)).json() == ["Урок A"]
+        assert set_account_suspended(storage, user_id=USER_A, suspended=True)
+        assert not set_account_suspended(storage, user_id=USER_A, suspended=True)
+        assert (await a.get(STORED_ROUTE)).status_code == 401
+        assert set_account_suspended(storage, user_id=USER_A, suspended=False)
+        assert not set_account_suspended(storage, user_id=USER_A, suspended=False)
+        assert (await a.get(STORED_ROUTE)).status_code == 401
+        assert (await b.get(STORED_ROUTE)).json() == ["Урок B"]
+        add_session(storage, label=b"fresh A", authz_version=3)
+        assert (await fresh.get(STORED_ROUTE)).json() == ["Урок A"]

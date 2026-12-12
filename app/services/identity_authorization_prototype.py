@@ -1,8 +1,8 @@
-"""Principal lookup and role revocation for an isolated identity-store prototype."""
+"""Principal lookup and account lifecycle for an isolated identity-store prototype."""
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import and_, select, update
 from sqlalchemy.engine import Connection
@@ -95,3 +95,70 @@ def revoke_tenant_role(conn: Connection, *, assignment_id: UUID, now: datetime) 
         .values(authz_version=u.authz_version + 1)
     )
     return True
+
+
+def grant_tenant_role(
+    conn: Connection, *, membership_id: UUID, role: str, now: datetime
+) -> UUID | None:
+    """Assign a role through a trusted transaction, invalidating earlier sessions.
+
+    The caller authorizes this write and must commit the entire operation or
+    roll back on error. No live route calls this prototype.
+    """
+    if role not in {"teacher", "tenant_admin"}:
+        raise ValueError("not a supported cabinet role")
+    if now.utcoffset() is None:
+        raise ValueError("now must carry a time zone")
+    m, t, u, a = tenant_memberships.c, tenants.c, users.c, tenant_role_assignments.c
+    existing = (
+        select(a.id)
+        .where(a.membership_id == membership_id, a.role == role, a.revoked_at.is_(None))
+        .exists()
+    )
+    eligible_user = (
+        select(m.user_id)
+        .select_from(tenant_memberships.join(tenants, t.id == m.tenant_id))
+        .where(
+            m.id == membership_id,
+            m.status == "active",
+            t.status == "active",
+            ~existing,
+        )
+        .scalar_subquery()
+    )
+    changed_user = conn.execute(
+        update(users)
+        .where(u.id == eligible_user, u.status == "active")
+        .values(authz_version=u.authz_version + 1)
+        .returning(u.id)
+    ).scalar_one_or_none()
+    if changed_user is None:
+        return None
+
+    # The unique active-role index rejects simultaneous duplicate grants even if
+    # both requests saw no grant. In that case the caller rolls back the bump too.
+    assignment_id = uuid4()
+    conn.execute(
+        tenant_role_assignments.insert().values(
+            id=assignment_id,
+            membership_id=membership_id,
+            role=role,
+            granted_at=now.astimezone(UTC),
+        )
+    )
+    return assignment_id
+
+
+def set_account_suspended(conn: Connection, *, user_id: UUID, suspended: bool) -> bool:
+    """Only allow active↔suspended; never re-enable a disabled/invited account."""
+    before, after = ("active", "suspended") if suspended else ("suspended", "active")
+    u = users.c
+    return (
+        conn.execute(
+            update(users)
+            .where(u.id == user_id, u.status == before)
+            .values(status=after, authz_version=u.authz_version + 1)
+            .returning(u.id)
+        ).scalar_one_or_none()
+        is not None
+    )
