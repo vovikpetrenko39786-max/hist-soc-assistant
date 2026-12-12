@@ -18,7 +18,36 @@ from app.models.entities import (
     SourcePage,
     SourceSection,
 )
-from app.services.pdf_ingestion import PDFIngestionAnalyzer
+from app.services.pdf_ingestion import ChunkExtract, PDFIngestionAnalyzer, PDFInspection
+
+
+PENDING_REPLACEMENT = "replacement_pending"
+
+
+async def pending_replacement(session: AsyncSession, source_id: uuid.UUID) -> SourceIngestionRun | None:
+    """Call under the source row lock. There can be only one pending edition."""
+    return (await session.scalars(
+        select(SourceIngestionRun).where(
+            SourceIngestionRun.source_id == source_id,
+            SourceIngestionRun.status == PENDING_REPLACEMENT,
+        ).execution_options(populate_existing=True)
+    )).one_or_none()
+
+
+def active_revision(source: Source) -> dict:
+    return {
+        "file_hash": source.file_hash,
+        "ingested_at": (source.ingested_at.astimezone(timezone.utc).isoformat()
+                        if source.ingested_at else None),
+    }
+
+
+async def lock_digest(session: AsyncSession, file_hash: str) -> None:
+    # All writers take the digest lock before the source row lock.
+    digest_lock = int.from_bytes(bytes.fromhex(file_hash)[:8], "big", signed=True)
+    await session.execute(select(func.pg_advisory_xact_lock(
+        literal(digest_lock, type_=BigInteger())
+    )))
 
 
 class SourceIngestionError(Exception):
@@ -98,10 +127,7 @@ class SourceIngestionService:
             # Serialize matching content across cards, then uploads to the same
             # card. A hash-key collision only serializes unrelated uploads; the
             # duplicate check below still compares the full SHA-256.
-            digest_lock = int.from_bytes(bytes.fromhex(file_hash)[:8], "big", signed=True)
-            await session.execute(select(func.pg_advisory_xact_lock(
-                literal(digest_lock, type_=BigInteger())
-            )))
+            await lock_digest(session, file_hash)
             # The upload can be slow. Lock only once it is staged, then reload
             # the row: another transaction may have uploaded an edition meanwhile.
             source = await self._lock_source(session, source_id)
@@ -114,12 +140,26 @@ class SourceIngestionService:
             if duplicate is not None:
                 raise DuplicateSourceFileError(duplicate.id)
 
+            other_card = await session.scalar(select(SourceIngestionRun.source_id).where(
+                SourceIngestionRun.file_hash == file_hash,
+                SourceIngestionRun.status == PENDING_REPLACEMENT,
+                SourceIngestionRun.source_id != source.id,
+            ))
+            if other_card is not None:
+                raise DuplicateSourceFileError(other_card)
+
+            # A retried upload must not invalidate an existing index. Explicit
+            # replacement may still rebuild the same bytes, e.g. after OCR fixes.
+            if source.file_hash == file_hash and not replace:
+                raise DuplicateSourceFileError(source.id)
+
             if source.file_hash and source.file_hash != file_hash and not replace:
                 raise SourceIngestionError(
                     'Source already has another file. Use replace=true to replace it.'
                 )
 
-            final_name = f'{file_hash[:12]}_{self._safe_filename(original_name)}'
+            # Never overwrite the active PDF, even on an explicit same-byte rebuild.
+            final_name = f'{uuid.uuid4().hex}_{self._safe_filename(original_name)}'
             final_path = source_dir / final_name
             temp_path.replace(final_path)
         finally:
@@ -130,7 +170,6 @@ class SourceIngestionService:
                 pass
 
         source_id_value = source.id
-        had_active_file = bool(source.file_path or source.file_hash)
         failed_run_data = {
             'source_id': source_id_value,
             'status': 'failed',
@@ -169,9 +208,11 @@ class SourceIngestionService:
 
             if inspection.page_count == 0:
                 raise SourceIngestionError('PDF has no pages')
+            if inspection.file_hash != file_hash:
+                raise SourceIngestionError('PDF changed during upload')
 
             chunks = self.analyzer.make_chunks(inspection)
-            if had_active_file and not chunks:
+            if not chunks:
                 previous_chunk_id = await session.scalar(
                     select(SourceChunk.id).where(SourceChunk.source_id == source_id_value).limit(1)
                 )
@@ -181,102 +222,40 @@ class SourceIngestionService:
                         'Run OCR and try again.'
                     )
 
-            # Re-ingestion is replacement of extracted derivatives for this source.
-            await session.execute(delete(SourceChunk).where(SourceChunk.source_id == source.id))
-            await session.execute(delete(SourceSection).where(SourceSection.source_id == source.id))
-            await session.execute(delete(SourcePage).where(SourcePage.source_id == source.id))
+            # Keep the active rows and PDF intact across requests and process
+            # restarts. Only the explicit /embed operation may publish a candidate.
+            indexed = await session.scalar(select(SourceChunk.id).where(
+                SourceChunk.source_id == source_id,
+                SourceChunk.embedding_status == "ready",
+                SourceChunk.embedding.is_not(None),
+            ).limit(1))
+            previous = await pending_replacement(session, source_id)
+            if previous is not None:
+                previous.status = "superseded"
+                previous.completed_at = datetime.now(timezone.utc)
 
-            for page in inspection.pages:
-                session.add(SourcePage(
-                    source_id=source.id,
-                    page_number_pdf=page.page_number_pdf,
-                    page_label=page.page_label,
-                    printed_page=page.printed_page,
-                    text=page.text,
-                    text_hash=page.text_hash,
-                    char_count=page.char_count,
-                    has_text=page.has_text,
-                    extraction_method='pymupdf',
-                    metadata_json={'width': page.width, 'height': page.height},
-                ))
-            run.status = 'text_extracted'
-            await session.flush()
-
-            section_rows: dict[int, SourceSection] = {}
-            for sec in inspection.sections:
-                parent = section_rows.get(sec.parent_order_index) if sec.parent_order_index is not None else None
-                row = SourceSection(
-                    source_id=source.id,
-                    parent_section_id=parent.id if parent else None,
-                    toc_level=sec.level,
-                    title=sec.title,
-                    start_page_pdf=sec.start_page_pdf,
-                    end_page_pdf=sec.end_page_pdf,
-                    order_index=sec.order_index,
-                )
-                session.add(row)
-                await session.flush()
-                section_rows[sec.order_index] = row
-            run.sections_created = len(section_rows)
-            failed_run_data['sections_created'] = len(section_rows)
-
-            for chunk in chunks:
-                sec_row = section_rows.get(chunk.section_order_index) if chunk.section_order_index is not None else None
-                session.add(SourceChunk(
-                    source_id=source.id,
-                    section_id=sec_row.id if sec_row else None,
-                    chunk_index=chunk.chunk_index,
-                    section=sec_row.title[:300] if sec_row else None,
-                    page_pdf=chunk.page_pdf_start,
-                    page_pdf_end=chunk.page_pdf_end,
-                    page_print=chunk.page_print_start,
-                    page_print_end=chunk.page_print_end,
-                    content_type='main_text',
-                    text=chunk.text,
-                    text_hash=chunk.text_hash,
-                    char_count=chunk.char_count,
-                    embedding_status='pending',
-                    metadata_json={'ingestion_version': 'v0.7'},
-                ))
-            run.chunks_created = len(chunks)
-            failed_run_data['chunks_created'] = len(chunks)
-
-            source.file_path = str(final_path)
-            source.file_hash = inspection.file_hash
-            source.page_count = inspection.page_count
-            source.has_text_layer = inspection.has_text_layer
-            source.text_char_count = inspection.text_char_count
-            source.ingested_at = datetime.now(timezone.utc)
-            metadata = dict(source.metadata_json or {})
-            for key in ('embedding_provider', 'embedding_model', 'embedding_dim',
-                        'embedding_production_quality'):
-                metadata.pop(key, None)
-            source.metadata_json = {
-                **metadata,
-                'pdf_metadata': inspection.metadata,
-                'pages_with_text': inspection.pages_with_text,
-                'ingestion_version': 'v0.7',
-            }
-
-            if inspection.needs_ocr:
-                source.availability_status = 'needs_ocr'
-                source.ingestion_status = 'needs_ocr'
-                run.status = 'needs_ocr'
-            elif chunks:
-                # Chunks exist, but embeddings are intentionally not generated in v0.7.
-                source.availability_status = 'chunked'
-                source.ingestion_status = 'chunked_embedding_pending'
-                run.status = 'chunked_embedding_pending'
+            if indexed is not None:
+                run.status = PENDING_REPLACEMENT
+                run.metadata_json = {"base_revision": active_revision(source)}
             else:
-                source.availability_status = 'text_extracted'
-                source.ingestion_status = 'text_extracted'
-                run.status = 'text_extracted'
-
-            run.completed_at = datetime.now(timezone.utc)
+                await self.install_pdf(session, source, run, inspection, chunks)
+                failed_run_data.update(
+                    sections_created=run.sections_created, chunks_created=run.chunks_created
+                )
+                if inspection.needs_ocr:
+                    source.availability_status = source.ingestion_status = run.status = 'needs_ocr'
+                elif chunks:
+                    source.availability_status = 'chunked'
+                    source.ingestion_status = run.status = 'chunked_embedding_pending'
+                else:
+                    source.availability_status = source.ingestion_status = run.status = 'text_extracted'
+                run.completed_at = datetime.now(timezone.utc)
+            # Build the response while a failure can still roll back the change.
+            # A read after commit could incorrectly record a second, failed run.
+            await session.flush()
+            result = self._run_result(source, run)
             await session.commit()
-            await session.refresh(run)
-
-            return self._run_result(source, run)
+            return result
         except Exception as exc:
             # Never commit derivative deletes or a partially built replacement.
             await session.rollback()
@@ -304,16 +283,112 @@ class SourceIngestionService:
                 raise
             raise SourceIngestionError(str(exc)) from exc
 
+    @staticmethod
+    async def install_pdf(
+        session: AsyncSession,
+        source: Source,
+        run: SourceIngestionRun,
+        inspection: PDFInspection,
+        chunks: list[ChunkExtract],
+    ) -> list[SourceChunk]:
+        """Replace derivatives inside the caller's transaction, under its source lock."""
+        await session.execute(delete(SourceChunk).where(SourceChunk.source_id == source.id))
+        await session.execute(delete(SourceSection).where(SourceSection.source_id == source.id))
+        await session.execute(delete(SourcePage).where(SourcePage.source_id == source.id))
+
+        for page in inspection.pages:
+            session.add(SourcePage(
+                source_id=source.id,
+                page_number_pdf=page.page_number_pdf,
+                page_label=page.page_label,
+                printed_page=page.printed_page,
+                text=page.text,
+                text_hash=page.text_hash,
+                char_count=page.char_count,
+                has_text=page.has_text,
+                extraction_method='pymupdf',
+                metadata_json={'width': page.width, 'height': page.height},
+            ))
+        run.status = 'text_extracted'
+        await session.flush()
+
+        section_rows: dict[int, SourceSection] = {}
+        for sec in inspection.sections:
+            parent = section_rows.get(sec.parent_order_index) if sec.parent_order_index is not None else None
+            row = SourceSection(
+                source_id=source.id,
+                parent_section_id=parent.id if parent else None,
+                toc_level=sec.level,
+                title=sec.title,
+                start_page_pdf=sec.start_page_pdf,
+                end_page_pdf=sec.end_page_pdf,
+                order_index=sec.order_index,
+            )
+            session.add(row)
+            await session.flush()
+            section_rows[sec.order_index] = row
+        run.sections_created = len(section_rows)
+
+        rows = []
+        for chunk in chunks:
+            sec_row = section_rows.get(chunk.section_order_index) if chunk.section_order_index is not None else None
+            rows.append(SourceChunk(
+                source_id=source.id,
+                section_id=sec_row.id if sec_row else None,
+                chunk_index=chunk.chunk_index,
+                section=sec_row.title[:300] if sec_row else None,
+                page_pdf=chunk.page_pdf_start,
+                page_pdf_end=chunk.page_pdf_end,
+                page_print=chunk.page_print_start,
+                page_print_end=chunk.page_print_end,
+                content_type='main_text',
+                text=chunk.text,
+                text_hash=chunk.text_hash,
+                char_count=chunk.char_count,
+                embedding_status='pending',
+                metadata_json={'ingestion_version': 'v0.7'},
+            ))
+        session.add_all(rows)
+        run.chunks_created = len(rows)
+
+        source.file_path = run.stored_file_path
+        source.file_hash = inspection.file_hash
+        source.page_count = inspection.page_count
+        source.has_text_layer = inspection.has_text_layer
+        source.text_char_count = inspection.text_char_count
+        source.ingested_at = datetime.now(timezone.utc)
+        metadata = dict(source.metadata_json or {})
+        for key in ('embedding_provider', 'embedding_model', 'embedding_dim',
+                    'embedding_production_quality'):
+            metadata.pop(key, None)
+        source.metadata_json = {
+            **metadata,
+            'pdf_metadata': inspection.metadata,
+            'pages_with_text': inspection.pages_with_text,
+            'ingestion_version': 'v0.7',
+        }
+        return rows
+
     async def status(self, session: AsyncSession, source_id: uuid.UUID) -> dict:
-        source = await session.scalar(select(Source).where(Source.id == source_id))
-        if source is None:
-            raise SourceIngestionError('Source not found')
-        run = await session.scalar(
-            select(SourceIngestionRun)
-            .where(SourceIngestionRun.source_id == source_id)
+        # Use a single database snapshot so the status cannot combine the
+        # active PDF before a switch with a run reported after the switch.
+        pending = (
+            select(SourceIngestionRun.id)
+            .where(SourceIngestionRun.source_id == Source.id,
+                   SourceIngestionRun.status == PENDING_REPLACEMENT)
+            .correlate(Source).scalar_subquery()
+        )
+        row = (await session.execute(
+            select(Source, SourceIngestionRun, pending)
+            .outerjoin(SourceIngestionRun, SourceIngestionRun.source_id == Source.id)
+            .where(Source.id == source_id)
             .order_by(SourceIngestionRun.started_at.desc())
             .limit(1)
-        )
+            .execution_options(populate_existing=True)
+        )).one_or_none()
+        if row is None:
+            raise SourceIngestionError('Source not found')
+        source, run, pending_id = row
         return {
             'source_id': str(source.id),
             'source_key': source.source_key,
@@ -326,6 +401,7 @@ class SourceIngestionService:
             'has_text_layer': source.has_text_layer,
             'text_char_count': source.text_char_count,
             'latest_run': None if run is None else self._run_only(run),
+            'pending_run_id': str(pending_id) if pending_id else None,
         }
 
     @staticmethod
@@ -354,9 +430,7 @@ class SourceIngestionService:
             'title': source.title,
             'availability_status': source.availability_status,
             'ingestion_status': source.ingestion_status,
-            'file_hash': source.file_hash,
-            'page_count': source.page_count,
-            'has_text_layer': source.has_text_layer,
-            'text_char_count': source.text_char_count,
+            'active_file_hash': source.file_hash,
+            'has_text_layer': bool(run.pages_with_text),
             **self._run_only(run),
         }

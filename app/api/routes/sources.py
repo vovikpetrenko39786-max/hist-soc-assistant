@@ -2,7 +2,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
-from app.api.deps import get_session
+from app.api.deps import get_session, require_library_admin
 from app.schemas.sources import SourceCatalogOut, SourceIngestionOut, SourceIngestionStatusOut, SourceResolveRequest, SourceResolveResult
 from app.services.sources import SourceCatalogService
 from app.services.source_ingestion import DuplicateSourceFileError, SourceIngestionError, SourceIngestionService
@@ -22,7 +22,10 @@ async def resolve_preview(payload: SourceResolveRequest):
     return service.resolve_preview(payload.subject,payload.grade,payload.level,payload.unit_title,payload.topic_title)
 
 
-@router.post('/{source_id}/ingest', response_model=SourceIngestionOut)
+@router.post(
+    '/{source_id}/ingest', response_model=SourceIngestionOut,
+    dependencies=[Depends(require_library_admin)],
+)
 async def ingest_source_pdf(
     source_id: uuid.UUID,
     file: UploadFile = File(...),

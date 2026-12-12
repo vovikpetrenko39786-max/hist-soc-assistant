@@ -47,6 +47,7 @@ class SourceResolveResult(BaseModel):
 
 class SourceIngestionOut(BaseModel):
     source_id: str
+    active_file_hash: str | None = None
     source_key: str | None = None
     title: str
     availability_status: str | None = None
@@ -80,3 +81,4 @@ class SourceIngestionStatusOut(BaseModel):
     has_text_layer: bool = False
     text_char_count: int | None = None
     latest_run: dict | None = None
+    pending_run_id: str | None = None

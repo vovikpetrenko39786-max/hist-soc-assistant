@@ -16,17 +16,19 @@ from types import SimpleNamespace
 import uuid
 
 import fitz
+import httpx
 import psycopg
 from psycopg import sql
 import pytest
 import pytest_asyncio
-from fastapi import HTTPException, UploadFile
+from fastapi import FastAPI, HTTPException, UploadFile
 from sqlalchemy import select, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models  # noqa: F401 - register complete metadata
 from app.api.routes import retrieval as retrieval_routes
+from app.api.routes import sources as source_routes
 from app.db.base import Base
 from app.models.entities import (
     Source,
@@ -171,6 +173,100 @@ async def create_active_source(session, tmp_path: Path, suffix: str):
 
 
 @pytest.mark.asyncio
+async def test_plain_retry_keeps_index_and_file(database, tmp_path, monkeypatch):
+    service = SourceIngestionService()
+    storage = tmp_path / "sources"
+    service.settings = SimpleNamespace(source_storage_dir=str(storage))
+    provider = embeddings.HashEmbeddingProvider()
+    monkeypatch.setattr(embeddings, "get_embedding_provider", lambda: provider)
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        page.insert_textbox((45, 50, 550, 780), "Synthetic lesson on world history.\n" * 30)
+        payload = pdf.tobytes()
+
+    async with database() as session:
+        source, *_ = await create_active_source(session, tmp_path, "b")
+        source_id = source.id
+        initial = await service.ingest_pdf(
+            session, source_id, UploadFile(filename="book.pdf", file=io.BytesIO(payload)),
+            replace=True,
+        )
+        await embeddings.EmbeddingService().embed_source(session, source_id)
+    async with database() as session:
+        source = await session.get(Source, source_id)
+        path = Path(source.file_path)
+        chunks = select(SourceChunk).where(SourceChunk.source_id == source_id)
+        first = (await session.scalars(chunks)).one()
+        revision = (source.ingested_at, first.id, list(first.embedding))
+
+    async def isolated_session():
+        async with database() as session:
+            yield session
+
+    app = FastAPI()
+    app.include_router(source_routes.router, prefix="/api/v1")
+    app.dependency_overrides[source_routes.get_session] = isolated_session
+    app.dependency_overrides[source_routes.require_library_admin] = lambda: None
+    monkeypatch.setattr(source_routes, "ingestion_service", service)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://ci.local"
+    ) as client:
+        retry = await client.post(
+            f"/api/v1/sources/{source_id}/ingest",
+            files={"file": ("renamed.pdf", payload, "application/pdf")},
+        )
+    assert retry.status_code == 409
+    assert retry.json()["detail"]["existing_source_id"] == str(source_id)
+
+    async with database() as session:
+        current = await session.get(Source, source_id)
+        chunk = (await session.scalars(chunks)).one()
+        assert (current.ingested_at, chunk.id, list(chunk.embedding)) == revision
+        assert current.ingestion_status == "rag_ready_dev"
+        assert Path(current.file_path) == path and path.read_bytes() == payload
+        assert list(path.parent.iterdir()) == [path]
+        runs = select(SourceIngestionRun).where(SourceIngestionRun.source_id == source_id)
+        assert str((await session.scalars(runs)).one().id) == initial["run_id"]
+
+
+@pytest.mark.asyncio
+async def test_replacement_does_not_depend_on_post_commit_read(database, tmp_path, monkeypatch):
+    service = SourceIngestionService()
+    service.settings = SimpleNamespace(source_storage_dir=str(tmp_path / "sources"))
+    async with database() as session:
+        source, *_ = await create_active_source(session, tmp_path, "c")
+        source_id = source.id
+        commit = session.commit
+        committed = False
+
+        async def record_commit():
+            nonlocal committed
+            await commit()
+            committed = True
+
+        refresh = session.refresh
+
+        async def reject_late_refresh(*args, **kwargs):
+            if committed:
+                raise RuntimeError("unavailable after commit")
+            return await refresh(*args, **kwargs)
+
+        monkeypatch.setattr(session, "commit", record_commit)
+        monkeypatch.setattr(session, "refresh", reject_late_refresh)
+        result = await service.ingest_pdf(session, source_id, pdf_upload(), replace=True)
+        assert committed
+
+    async with database() as session:
+        current = await session.get(Source, source_id)
+        assert current.file_hash == result["file_hash"]
+        runs = select(SourceIngestionRun).where(SourceIngestionRun.source_id == source_id)
+        run = (await session.scalars(runs)).one()
+        assert str(run.id) == result["run_id"]
+        assert run.status == result["status"] != "failed"
+        assert result["completed_at"] == run.completed_at.isoformat()
+
+
+@pytest.mark.asyncio
 async def test_failed_replacement_preserves_active_derivatives(database, tmp_path, monkeypatch):
     async with database() as session:
         source, page_id, section_id, chunk_id = await create_active_source(
@@ -193,8 +289,8 @@ async def test_failed_replacement_preserves_active_derivatives(database, tmp_pat
     async with database() as session:
         execute = session.execute
 
-        async def fail_after_first_delete(statement):
-            result = await execute(statement)
+        async def fail_after_first_delete(statement, *args, **kwargs):
+            result = await execute(statement, *args, **kwargs)
             if statement.is_delete:
                 raise RuntimeError("synthetic rebuild failure")
             return result
@@ -663,17 +759,28 @@ async def test_indexing_cannot_publish_after_pdf_replacement(database, tmp_path,
 
     async with database() as session:
         source = await session.get(Source, source_id)
-        assert source.file_hash == sha256(new_pdf).hexdigest()
-        assert source.ingestion_status == "chunked_embedding_pending"
-        assert "embedding_model" not in source.metadata_json
+        # A stale worker cannot overwrite the active index, even when the new
+        # candidate has the same bytes and only its run ID distinguishes it.
+        assert source.file_hash == sha256(old_pdf).hexdigest()
+        assert source.ingestion_status == "rag_ready_dev"
+        assert source.metadata_json["embedding_model"] == provider.model
+        run = await session.scalar(select(SourceIngestionRun).where(
+            SourceIngestionRun.source_id == source_id,
+            SourceIngestionRun.status == "replacement_pending",
+        ))
+        assert run.file_hash == sha256(new_pdf).hexdigest()
+        assert run.stored_file_path != source.file_path
         chunks = (await session.scalars(
             select(SourceChunk).where(SourceChunk.source_id == source_id)
         )).all()
-        assert chunks and all(c.embedding is None and c.embedding_status == "pending" for c in chunks)
+        assert chunks and all(c.embedding is not None and c.embedding_status == "ready" for c in chunks)
+        assert all(c.embedding_model == provider.model for c in chunks)
 
     monkeypatch.setattr(embeddings, "get_embedding_provider", lambda: provider)
     async with database() as session:
-        result = await retrieval_routes.embed_source(source_id, force=False, session=session)
+        result = await retrieval_routes.embed_source(
+            source_id, force=False, session=session, replacement_run_id=run.id
+        )
         assert result["chunks_ready"] == result["chunks_total"] > 0
         search = retrieval.RetrievalService()
         hit = (await search.retrieve(session, RetrievalRequest(

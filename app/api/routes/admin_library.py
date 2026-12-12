@@ -1,12 +1,11 @@
 import re
-import secrets
 import uuid
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_session
+from app.api.deps import check_library_admin, get_session
 from app.core.config import get_settings
 from app.models.entities import Source
 from app.services.embeddings import EmbeddingError, EmbeddingService
@@ -19,10 +18,7 @@ embeddings = EmbeddingService()
 
 
 def _admin(key: str | None):
-    if not settings.admin_api_key:
-        raise HTTPException(status_code=503, detail="ADMIN_API_KEY is not configured")
-    if not key or not secrets.compare_digest(key, settings.admin_api_key):
-        raise HTTPException(status_code=401, detail="Invalid admin key")
+    check_library_admin(key, settings.admin_api_key)
 
 
 def _key(title: str, grade: int | None, subject: str | None) -> str:

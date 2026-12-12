@@ -84,6 +84,11 @@ multipart field: `file`
 
 optional query: `replace=true`
 
+Для записи требуется серверный заголовок `X-Admin-Key`. При замене издания
+с готовыми векторами сохраните `run_id` из ответа `replacement_pending`.
+До успешного [завершения индексации](LIBRARY_UPDATE_RUNBOOK_RU.md) поиск
+использует прежнюю книгу.
+
 ### Проверить статус
 
 `GET /api/v1/sources/{source_id}/ingestion-status`

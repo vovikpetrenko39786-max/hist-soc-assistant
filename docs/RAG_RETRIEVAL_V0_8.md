@@ -47,6 +47,11 @@ EMBEDDING_DIM=384
 POST /api/v1/retrieval/sources/{source_id}/embed
 ```
 
+Для индексации требуется серверный заголовок `X-Admin-Key`. Если загружена
+замена с состоянием `replacement_pending`, добавьте параметр запроса
+`replacement_run_id` с идентификатором загрузки. [Порядок замены и
+восстановления после отказа](LIBRARY_UPDATE_RUNBOOK_RU.md).
+
 ### Hybrid search
 
 ```text

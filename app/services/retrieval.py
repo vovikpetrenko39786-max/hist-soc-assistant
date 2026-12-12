@@ -58,6 +58,14 @@ class RetrievalService:
             except EmbeddingError as exc:
                 warnings.append(f"Vector search unavailable: {exc}")
 
+        # Under READ COMMITTED, a replacement can finish between these two
+        # queries. Never mix old lexical hits with the new edition's vectors.
+        if lexical_rows and request.mode == "hybrid":
+            ids = {chunk.id for chunk, _, _ in lexical_rows}
+            live = set(await session.scalars(select(SourceChunk.id).where(SourceChunk.id.in_(ids))))
+            if live != ids:
+                raise RetrievalError("Textbook changed during search. Retry the request.")
+
         candidates: dict[uuid.UUID, Candidate] = {}
         for rank, (chunk, source, raw_score) in enumerate(lexical_rows, start=1):
             candidate = candidates.setdefault(

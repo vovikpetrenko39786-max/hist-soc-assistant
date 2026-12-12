@@ -1,10 +1,11 @@
 import asyncio
 import uuid
 
+import httpx
 import pytest
 
 from app.schemas.retrieval import RetrievalRequest
-from app.services.embeddings import HashEmbeddingProvider
+from app.services.embeddings import EmbeddingError, HashEmbeddingProvider, HttpEmbeddingProvider
 from app.services.retrieval import Candidate, RetrievalService
 
 
@@ -90,3 +91,23 @@ def test_snippet_contains_exact_phrase():
     )
     assert "Социальный институт" in snippet
     assert len(snippet) <= 182
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("positions", [[1, 0], [1, 1], [0, 3], [0, None]])
+async def test_http_embeddings_preserve_fragment_order(monkeypatch, positions):
+    rows = [
+        {"index": position, "embedding": vector}
+        for position, vector in zip(positions, [[0, 1], [1, 0]], strict=True)
+    ]
+
+    async def simulated_response(_self, url, **kwargs):
+        return httpx.Response(200, json={"data": rows}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", simulated_response)
+    provider = HttpEmbeddingProvider("https://provider.invalid", None, "test", 2)
+    if positions == [1, 0]:
+        assert await provider.embed_documents(["first", "second"]) == [[1, 0], [0, 1]]
+    else:
+        with pytest.raises(EmbeddingError, match="embedding index"):
+            await provider.embed_documents(["first", "second"])
