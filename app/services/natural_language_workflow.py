@@ -3,24 +3,21 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from app.schemas.output import OutputRenderRequest
 from app.schemas.pedagogy import (
     AssessmentSpec,
+    HomeworkSpec,
     PedagogyGenerationRequest,
     WorksheetSpec,
-    HomeworkSpec,
 )
-from app.schemas.output import OutputRenderRequest
 from app.schemas.workflow import (
     NaturalWorkflowRequest,
     ParsedArtifact,
     WorkflowPlan,
 )
+from app.services.curriculum_resolver import CurriculumResolutionError
 from app.services.output_service import OutputRenderError, OutputService
-from app.services.pedagogy_generation import (
-    PedagogyGenerationError,
-    PedagogyGenerationService,
-)
-
+from app.services.pedagogy_generation import PedagogyGenerationService
 
 _ARTIFACT_PATTERNS = {
     "lesson": (
@@ -310,7 +307,7 @@ class NaturalLanguageParser:
             confidence_parts.append(1.0)
         else:
             confidence_parts.append(0.0)
-            if not any(x in artifact_types for x in {"idea_enhancement", "informational"}):
+            if not any(x in artifact_types for x in ("idea_enhancement", "informational")):
                 notes.append("Не удалось надёжно выделить тему из свободного текста.")
 
         confidence = sum(confidence_parts) / len(confidence_parts)
@@ -437,6 +434,7 @@ class NaturalLanguageWorkflowService:
         plan = self.parser.parse(request)
         warnings = list(plan.notes)
         results = []
+        clarifications: list[str] = []
 
         # IDEA Enhancer and informational requests can work without curriculum topic.
         normal_artifacts = [
@@ -503,7 +501,20 @@ class NaturalLanguageWorkflowService:
 
             try:
                 generated = await self.generator.generate(session, ped_request)
-            except (PedagogyGenerationError, Exception) as exc:
+            except CurriculumResolutionError as exc:
+                clarification = str(exc)
+                if clarification not in clarifications:
+                    clarifications.append(clarification)
+                results.append({
+                    "artifact_type": item.artifact_type,
+                    "status": "needs_topic_clarification",
+                    "run_id": None,
+                    "quality_score": None,
+                    "files": [],
+                    "warnings": item_warnings + [clarification],
+                })
+                continue
+            except Exception as exc:  # noqa: BLE001
                 # Preserve partial workflow results rather than losing all previous artifacts.
                 results.append({
                     "artifact_type": item.artifact_type,
@@ -531,10 +542,12 @@ class NaturalLanguageWorkflowService:
                 audiences = []
                 if item.audience in {"teacher", "both"}:
                     audiences.append("teacher")
-                if item.audience in {"student", "both"}:
-                    # Lesson and idea enhancer may not have a student artifact.
-                    if generated.get("student_artifact") is not None:
-                        audiences.append("student")
+                # Lesson and idea enhancer may not have a student artifact.
+                if (
+                    item.audience in {"student", "both"}
+                    and generated.get("student_artifact") is not None
+                ):
+                    audiences.append("student")
 
                 for audience in audiences:
                     try:
@@ -576,10 +589,17 @@ class NaturalLanguageWorkflowService:
 
         successful = [x for x in results if x["status"] in {"generated", "dry_run"}]
         failed = [x for x in results if x["status"] in {"failed", "quality_failed"}]
-        if failed and successful:
+        only_clarifications = bool(results) and all(
+            item["status"] == "needs_topic_clarification" for item in results
+        )
+        if only_clarifications:
+            status = "planned"
+        elif (failed or clarifications) and successful:
             status = "partial"
-        elif failed and not successful:
+        elif failed:
             status = "failed"
+        elif clarifications:
+            status = "partial"
         else:
             status = "planned" if request.dry_run else "completed"
 
@@ -590,6 +610,11 @@ class NaturalLanguageWorkflowService:
             f"Готовых файлов: {file_count}. "
             f"Стратегия знаний: {plan.knowledge_policy}."
         )
+
+        if only_clarifications:
+            summary = " ".join(clarifications)
+        else:
+            warnings.extend(clarifications)
 
         return {
             "status": status,

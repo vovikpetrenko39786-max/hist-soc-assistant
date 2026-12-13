@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import uuid
 
-from sqlalchemy import String, cast, func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.catalog import Curriculum, CurriculumUnit, GradeLevel, Subject, Topic
@@ -14,15 +14,18 @@ class CurriculumResolutionError(RuntimeError):
 
 
 def _norm(text: str) -> str:
-    return " ".join(re.findall(r"[\wа-яё]+", text.casefold(), flags=re.UNICODE))
+    return " ".join(re.findall(r"[^\W_]+", text.casefold().replace("ё", "е")))
 
 
-def _token_score(query: str, candidate: str) -> float:
-    q = set(_norm(query).split())
-    c = set(_norm(candidate).split())
-    if not q or not c:
-        return 0.0
-    return len(q & c) / len(q | c)
+def _match_rank(query: str, title: str, aliases: list) -> int:
+    labels = {_norm(title), *(_norm(alias) for alias in aliases if isinstance(alias, str))}
+    if query in labels:
+        return 2
+    # Allow an unambiguous multiword heading, but not a shared word, a
+    # substring inside a word, or reordered/spread-out tokens.
+    if " " in query and any(label.startswith(query + " ") for label in labels):
+        return 1
+    return 0
 
 
 class CurriculumResolver:
@@ -39,14 +42,15 @@ class CurriculumResolver:
         if topic_id:
             topic = await session.scalar(select(Topic).where(Topic.id == topic_id))
             if topic is None:
-                raise CurriculumResolutionError("Topic not found")
+                raise CurriculumResolutionError("В каталоге нет темы с указанным идентификатором.")
             return topic
 
-        if not topic_text:
-            raise CurriculumResolutionError("Topic text is required")
+        query = _norm(topic_text or "")
+        if not query:
+            raise CurriculumResolutionError("Уточните тему: напишите её название.")
 
         stmt = (
-            select(Topic, Curriculum, Subject, GradeLevel)
+            select(Topic, Subject.name, GradeLevel.grade, Curriculum.level, Curriculum.version)
             .join(CurriculumUnit, Topic.unit_id == CurriculumUnit.id)
             .join(Curriculum, CurriculumUnit.curriculum_id == Curriculum.id)
             .join(Subject, Curriculum.subject_id == Subject.id)
@@ -61,42 +65,37 @@ class CurriculumResolver:
         if level:
             stmt = stmt.where(Curriculum.level == level)
 
-        pattern = f"%{topic_text.casefold()}%"
-        direct_stmt = stmt.where(
-            or_(
-                func.lower(Topic.title).like(pattern),
-                func.lower(cast(Topic.aliases, String)).like(pattern),
-            )
-        ).limit(20)
+        matches = []
+        best_rank = 0
+        for topic, subject_name, topic_grade, topic_level, version in await session.execute(stmt):
+            rank = _match_rank(query, topic.title, topic.aliases or [])
+            if not rank or rank < best_rank:
+                continue
+            if rank > best_rank:
+                matches.clear()
+                best_rank = rank
+            matches.append((topic, subject_name, topic_grade, topic_level, version))
 
-        rows = (await session.execute(direct_stmt)).all()
-        if not rows:
-            rows = (await session.execute(stmt.limit(300))).all()
-
-        if not rows:
-            raise CurriculumResolutionError("No curriculum topics found in the selected scope")
-
-        query = _norm(topic_text)
-        ranked = []
-        for topic, curriculum, subj, grade_level in rows:
-            texts = [topic.title] + list(topic.aliases or [])
-            score = max((_token_score(query, text) for text in texts), default=0.0)
-            if _norm(topic.title) == query:
-                score += 1.0
-            ranked.append((score, topic, curriculum, subj, grade_level))
-
-        ranked.sort(key=lambda x: x[0], reverse=True)
-        best = ranked[0]
-        if best[0] <= 0:
+        label = f"«{topic_text.strip()[:160]}»"
+        if not matches:
+            scope = f" для {grade}-го класса" if grade is not None else ""
             raise CurriculumResolutionError(
-                f"Could not confidently resolve topic: {topic_text}"
+                f"Не нашёл в выбранной программе{scope} тему {label}. "
+                "Уточните её название, например по оглавлению учебника. "
+                "Другую тему вместо неё не подставляю."
             )
-
-        # Ambiguity guard.
-        if len(ranked) > 1 and best[0] < 1.0 and abs(best[0] - ranked[1][0]) < 0.08:
+        if len(matches) > 1:
+            levels = {"basic": "базовый", "advanced": "углублённый"}
+            options = sorted({
+                f"«{t.title[:120]}» ({s}, {g} кл., {levels.get(l, l)}, {v})"
+                for t, s, g, l, v in matches
+            })
+            displayed = "; ".join(options[:3])
+            if len(options) > 3:
+                displayed += "; …"
             raise CurriculumResolutionError(
-                f"Ambiguous topic resolution for '{topic_text}'. "
-                f"Best candidates: '{best[1].title}' and '{ranked[1][1].title}'."
+                f"В каталоге несколько карточек для темы {label}: {displayed}. "
+                "Уточните полное название, класс или уровень программы."
             )
 
-        return best[1]
+        return matches[0][0]
