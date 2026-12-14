@@ -4,6 +4,7 @@ import io
 import json
 import os
 import uuid
+from contextlib import asynccontextmanager
 
 import pytest
 from docx import Document
@@ -14,14 +15,47 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.api.deps import get_session
 from app.db.base import Base
 from app.main import app
-from app.models.catalog import Topic
-from app.models.entities import GenerationRun
+from app.models.catalog import Topic, TopicSource
+from app.models.entities import GenerationRun, Source, SourceChunk
 from app.services import output_service, pedagogy_generation
 from app.services.curriculum_resolver import CurriculumResolutionError, CurriculumResolver
 from scripts import import_official_curricula
 
 PG_URL = os.getenv("TOPIC_TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not PG_URL, reason="requires disposable PostgreSQL with pgvector")
+
+
+@asynccontextmanager
+async def curriculum_test_db(tmp_path, monkeypatch):
+    name = f"topic_test_{uuid.uuid4().hex}"
+    admin = create_async_engine(PG_URL)
+    async with admin.begin() as conn:
+        await conn.execute(text(f'CREATE SCHEMA "{name}"'))
+    engine = create_async_engine(
+        PG_URL,
+        connect_args={"server_settings": {"search_path": f"{name},public"}},
+        json_serializer=lambda obj: json.dumps(obj, ensure_ascii=False, default=str),
+    )
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def test_session():
+        async with sessions() as session:
+            yield session
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, test_session)
+    monkeypatch.setattr(import_official_curricula, "SessionLocal", sessions)
+    monkeypatch.setattr(output_service.settings, "output_storage_dir", str(tmp_path))
+    monkeypatch.setattr(pedagogy_generation.settings, "generation_provider", "template")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        await import_official_curricula.import_dataset(import_official_curricula.DEFAULT_DATASET)
+        yield sessions
+    finally:
+        await engine.dispose()
+        async with admin.begin() as conn:
+            await conn.execute(text(f'DROP SCHEMA "{name}" CASCADE'))
+        await admin.dispose()
 
 
 def test_assistant_never_exports_another_curriculum_topic(tmp_path, monkeypatch):
@@ -71,29 +105,7 @@ def test_assistant_never_exports_another_curriculum_topic(tmp_path, monkeypatch)
         return artifact["run_id"]
 
     async def run():
-        name = f"topic_test_{uuid.uuid4().hex}"
-        admin = create_async_engine(PG_URL)
-        async with admin.begin() as conn:
-            await conn.execute(text(f'CREATE SCHEMA "{name}"'))
-        engine = create_async_engine(
-            PG_URL,
-            connect_args={"server_settings": {"search_path": f"{name},public"}},
-            json_serializer=lambda obj: json.dumps(obj, ensure_ascii=False, default=str),
-        )
-        sessions = async_sessionmaker(engine, expire_on_commit=False)
-
-        async def test_session():
-            async with sessions() as session:
-                yield session
-
-        monkeypatch.setitem(app.dependency_overrides, get_session, test_session)
-        monkeypatch.setattr(import_official_curricula, "SessionLocal", sessions)
-        monkeypatch.setattr(output_service.settings, "output_storage_dir", str(tmp_path))
-        monkeypatch.setattr(pedagogy_generation.settings, "generation_provider", "template")
-        try:
-            async with engine.begin() as conn:
-                await conn.run_sync(Base.metadata.create_all)
-            await import_official_curricula.import_dataset(import_official_curricula.DEFAULT_DATASET)
+        async with curriculum_test_db(tmp_path, monkeypatch) as sessions:
             async with AsyncClient(
                 transport=ASGITransport(app=app), base_url="http://test.invalid"
             ) as client:
@@ -116,10 +128,95 @@ def test_assistant_never_exports_another_curriculum_topic(tmp_path, monkeypatch)
                         session, topic_text=exact, subject="SOCIAL_STUDIES",
                         grade=10, level="basic",
                     )
-        finally:
-            await engine.dispose()
-            async with admin.begin() as conn:
-                await conn.execute(text(f'DROP SCHEMA "{name}" CASCADE'))
-            await admin.dispose()
 
     asyncio.run(run())
+
+
+def test_digital_state_reuses_seeded_source_and_separates_word_versions(tmp_path, monkeypatch):
+    subject, topic = "SOCIAL_STUDIES", "Цифровое государство"
+    key = "SYNTHETIC_OGE17_PUBLIC_FIXTURE"
+    snippet = (
+        "Цифровое государство. В учебной ситуации житель подаёт заявление "
+        "через портал района и видит дату его регистрации не выходя из дома. "
+        "Для тех, кто не пользуется интернетом, приём в учреждении сохраняется."
+    )
+    request = {
+        "message": f"9 класс, обществознание, {topic}. "
+        "Сделай проверочную в формате ОГЭ №17: 1 задание, максимум 2 балла. "
+        "Две версии для учителя и ученика, в Word.",
+        "allow_web_fallback": False,
+    }
+
+    def text_from_docx(content):
+        doc = Document(io.BytesIO(content))
+        return "\n".join(
+            [p.text for p in doc.paragraphs]
+            + [cell.text for table in doc.tables for row in table.rows for cell in row.cells]
+        )
+
+    async def verify():
+        async with curriculum_test_db(tmp_path, monkeypatch) as sessions:
+            async with sessions() as session:
+                card = await CurriculumResolver().resolve_topic(
+                    session, topic_text=topic, subject=subject, grade=9, level="basic"
+                )
+                source = Source(
+                    source_key=key, title="Учебный пример: районный портал",
+                    source_type="textbook", status="primary", origin="synthetic_test",
+                    subject=subject, grade=9, level="basic", has_text_layer=True, page_count=1,
+                )
+                session.add(source)
+                await session.flush()
+                session.add_all([
+                    TopicSource(topic_id=card.id, source_id=source.id, source_role="textbook"),
+                    SourceChunk(
+                        source_id=source.id, chunk_index=0, text=snippet,
+                        page_pdf=1, page_pdf_end=1, page_print=7, page_print_end=7,
+                    ),
+                ])
+                await session.commit()
+
+            run_ids, file_ids = set(), set()
+            for _ in range(2):
+                # New HTTP client, no cookies, no previous response, no re-upload.
+                # This is public catalog reuse; neither client is a teacher cabinet.
+                async with AsyncClient(
+                    transport=ASGITransport(app=app), base_url="http://test.invalid"
+                ) as client:
+                    response = await client.post("/api/v1/assistant", json=request)
+                    response.raise_for_status()
+                    payload = response.json()
+                    item, = payload["results"]
+                    assert payload["status"] == "completed", item["warnings"]
+                    assert item["status"] == "generated"
+                    assert payload["plan"]["assessment_task_count"] == 1
+                    assert payload["plan"]["assessment_max_points"] == 2
+                    run_ids.add(item["run_id"])
+                    assert len(item["files"]) == 2
+                    assert {file["audience"] for file in item["files"]} == {"student", "teacher"}
+                    docs = {}
+                    for file in item["files"]:
+                        file_ids.add(file["export_id"])
+                        download = await client.get(file["download_path"])
+                        download.raise_for_status()
+                        docs[file["audience"]] = text_from_docx(download.content)
+
+                async with sessions() as session:
+                    run = await session.get(GenerationRun, uuid.UUID(item["run_id"]))
+                    hit, = [x for x in run.source_manifest if x["source_key"] == key]
+                    assert hit["page_print_start"] == 7
+                    assert "видит дату его регистрации" in hit["snippet"]
+                    teacher, = run.output_json["teacher"]["tasks"]
+                    student, = run.output_json["student"]["tasks"]
+                    assert teacher["instruction"] == student["instruction"]
+                    assert teacher["points"] == student["points"] == 2
+                    assert student["answer"] is None and student["criteria"] is None
+                    assert teacher["answer"] in docs["teacher"]
+                    assert teacher["criteria"] in docs["teacher"]
+                    assert teacher["answer"] not in docs["student"]
+                    assert teacher["criteria"] not in docs["student"]
+                    assert all(topic in doc for doc in docs.values())
+            assert len(run_ids) == 2
+            assert len(file_ids) == 4
+
+    asyncio.run(verify())
