@@ -35,12 +35,18 @@ class LessonGenerationRequest(BaseModel):
         return self
 
 
+class LessonPracticeTask(BaseModel):
+    prompt: str
+    expected_answer: str
+
+
 class LessonTimelineStep(BaseModel):
     minutes: int = Field(ge=1)
     stage: str
     teacher_action: str
     student_action: str
     evidence_of_learning: str | None = None
+    practice_tasks: list[LessonPracticeTask] = Field(default_factory=list)
 
 
 class SourceReference(BaseModel):

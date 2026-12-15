@@ -531,6 +531,12 @@ class NaturalLanguageWorkflowService:
                 item_warnings.append(
                     "Материал не прошёл проверку качества и не отправлен как готовый файл."
                 )
+                for check in (generated.get("quality") or {}).get("checks", []):
+                    if check["code"] == "lesson_ready_practice" and not check["passed"]:
+                        warning = check["message"]
+                        item_warnings.append(warning)
+                        if warning not in warnings:
+                            warnings.append(warning)
             run_id = generated.get("run_id")
             if (
                 request.auto_render

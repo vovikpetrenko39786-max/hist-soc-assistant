@@ -1,3 +1,5 @@
+import re
+
 from app.schemas.generation import LessonArtifact
 from app.services.quality_gate import LessonQualityGate
 
@@ -33,11 +35,46 @@ def source_checks(artifact: dict, manifest: list[dict]):
     ]
 
 
+def _practice_check(lesson: LessonArtifact) -> dict:
+    def normalized(text: str) -> str:
+        return " ".join(re.findall(r"[^\W_]+", text.casefold().replace("ё", "е")))
+
+    tasks = [task for step in lesson.timeline for task in step.practice_tasks]
+    placeholders = (
+        "дать задание", "дает задание", "дает задачу", "предлагает задание",
+        "организует задание", "ответ проверяется по смыслу",
+        "проверить по смыслу", "оценивается по полноте", "ответ зависит от",
+    )
+    complete = bool(tasks)
+    for task in tasks:
+        prompt, answer = normalized(task.prompt), normalized(task.expected_answer)
+        if (
+            not prompt or not answer or prompt == answer
+            or answer in {"ответ", "указан правильный ответ", "ответы могут различаться"}
+            or any(text.startswith(placeholders) for text in (prompt, answer))
+        ):
+            complete = False
+    return {
+        "code": "lesson_ready_practice", "passed": complete, "severity": "error",
+        "message": (
+            "Есть задание для ученика и конкретный ответ для учителя." if complete else
+            "В конспекте нужно готовое задание и конкретный ответ, а не указание дать задание."
+        ),
+    }
+
+
 class PedagogyQualityGate:
     def evaluate(self, artifact_type, teacher, student, topic_card, manifest, *, require_sources=False):
         if artifact_type == "lesson":
             payload = dict(teacher); payload.pop("artifact_type", None)
-            return LessonQualityGate().evaluate(LessonArtifact.model_validate(payload), topic_card or {}, manifest)
+            lesson = LessonArtifact.model_validate(payload)
+            report = LessonQualityGate().evaluate(lesson, topic_card or {}, manifest)
+            practice = _practice_check(lesson)
+            report["checks"].append(practice)
+            report["passed"] = report["passed"] and practice["passed"]
+            score = round(100 * sum(c["passed"] for c in report["checks"]) / len(report["checks"]))
+            report["score"] = min(report["score"], score) if not practice["passed"] else report["score"]
+            return report
         checks = source_checks(teacher, manifest)
         def add(code, passed, message): checks.append({"code":code,"passed":bool(passed),"severity":"error","message":message})
         verified_manifest = [

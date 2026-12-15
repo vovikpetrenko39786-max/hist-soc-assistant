@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 import pytest
 from docx import Document
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.deps import get_session
@@ -19,6 +19,7 @@ from app.models.catalog import Topic, TopicSource
 from app.models.entities import GenerationRun, Source, SourceChunk
 from app.services import output_service, pedagogy_generation
 from app.services.curriculum_resolver import CurriculumResolutionError, CurriculumResolver
+from app.services.pedagogy_provider import TemplatePedagogyProvider
 from scripts import import_official_curricula
 
 PG_URL = os.getenv("TOPIC_TEST_DATABASE_URL")
@@ -89,6 +90,31 @@ def test_assistant_never_exports_another_curriculum_topic(tmp_path, monkeypatch)
         assert not item["files"] and not item["run_id"]
         assert not list(tmp_path.iterdir())
 
+        weak = await client.post("/api/v1/assistant", json=payload(exact))
+        weak.raise_for_status()
+        assert weak.json()["status"] == "failed"
+        weak_item, = weak.json()["results"]
+        assert weak_item["status"] == "quality_failed" and not weak_item["files"]
+        assert any("конкретный ответ" in w for w in weak.json()["warnings"])
+        assert not list(tmp_path.iterdir())
+        render = await client.post("/api/v1/outputs/render", json={
+            "generation_run_id": weak_item["run_id"], "audience": "teacher", "formats": ["docx"]
+        })
+        assert render.status_code == 400
+        assert "has not passed quality" in render.json()["detail"]
+
+        prompt = "Аня положила 1000 рублей на вклад. Что банк должен вернуть по окончании срока?"
+        key = "1000 рублей и проценты по условиям вклада."
+        generate = TemplatePedagogyProvider.generate
+
+        async def sample_with_task(self, context):
+            bundle = await generate(self, context)
+            bundle["teacher"]["timeline"][3]["practice_tasks"] = [
+                {"prompt": prompt, "expected_answer": key}
+            ]
+            return bundle
+
+        monkeypatch.setattr(TemplatePedagogyProvider, "generate", sample_with_task)
         accepted = await client.post("/api/v1/assistant", json=payload(exact))
         accepted.raise_for_status()
         ready = accepted.json()
@@ -102,19 +128,26 @@ def test_assistant_never_exports_another_curriculum_topic(tmp_path, monkeypatch)
         exported.raise_for_status()
         doc = Document(io.BytesIO(exported.content))
         assert exact in doc.paragraphs[0].text
-        return artifact["run_id"]
+        assert "Задание: " + prompt in [p.text for p in doc.paragraphs]
+        assert "Ожидаемый ответ: " + key in [p.text for p in doc.paragraphs]
+        return weak_item["run_id"], artifact["run_id"]
 
     async def run():
         async with curriculum_test_db(tmp_path, monkeypatch) as sessions:
             async with AsyncClient(
                 transport=ASGITransport(app=app), base_url="http://test.invalid"
             ) as client:
-                run_id = await verify(client)
+                weak_id, run_id = await verify(client)
             async with sessions() as session:
+                assert await session.get(GenerationRun, uuid.UUID(weak_id)) is not None
                 run, title = (await session.execute(
                     select(GenerationRun, Topic.title)
                     .outerjoin(Topic, GenerationRun.topic_id == Topic.id)
+                    .where(GenerationRun.id == uuid.UUID(run_id))
                 )).one()
+                assert await session.scalar(
+                    select(func.count()).select_from(GenerationRun)
+                ) == 2
                 assert run.id == uuid.UUID(run_id)
                 assert title == run.output_json["teacher"]["title"] == exact
                 resolver = CurriculumResolver()

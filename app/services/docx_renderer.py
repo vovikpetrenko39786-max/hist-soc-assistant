@@ -220,6 +220,10 @@ class DocxArtifactRenderer:
             for cell in table.rows[0].cells:
                 _set_cell_margins(cell)
                 cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.TOP
+            for task in step.get("practice_tasks") or []:
+                doc.add_paragraph("Задание: " + task["prompt"])
+                if audience == "teacher":
+                    doc.add_paragraph("Ожидаемый ответ: " + task["expected_answer"])
             doc.add_paragraph()
         if a.get("notebook"):
             self._heading(doc, "В тетрадь")
