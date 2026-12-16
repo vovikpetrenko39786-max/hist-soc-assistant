@@ -69,3 +69,10 @@ def test_idea_enhancement_does_not_require_topic():
         "Улучши идею."
     )
     assert "idea_enhancement" in [x.artifact_type for x in plan.artifacts]
+
+
+def test_lesson_notes_default_to_word_but_explicit_formats_and_text_override():
+    message = "10 класс, обществознание. Сделай конспект по теме «Социальные институты»."
+    assert parser(message).formats == ["docx"]
+    assert parser(message + " В PDF.").formats == ["pdf"]
+    assert parser(message + " Только текстом.", default_formats=["docx"]).formats == []

@@ -268,8 +268,15 @@ class NaturalLanguageParser:
             formats.append("docx")
         if "pdf" in low:
             formats.append("pdf")
-        if not formats and request.default_formats:
+        text_only = any(marker in low for marker in (
+            "только текстом", "без файла", "без файлов", "только в чате",
+        ))
+        if text_only:
+            formats = []
+        elif not formats and request.default_formats:
             formats = list(request.default_formats)
+        elif not formats and "lesson" in artifact_types and "конспект" in low:
+            formats = ["docx"]
 
         # Assessment options.
         assessment_task_count = None
@@ -343,7 +350,7 @@ class NaturalLanguageParser:
     ) -> str | None:
         # 1. Explicit "тема: ..."
         m = re.search(
-            r"(?:тема|по теме)\s*[:—–-]?\s*[«\"]?([^»\"\n.]+)[»\"]?",
+            r"(?:тема|по теме)\s*[:—–-]?\s*[«„“\"]?([^»“”\"\n.]+)[»“”\"]?",
             raw,
             flags=re.IGNORECASE,
         )
@@ -532,7 +539,7 @@ class NaturalLanguageWorkflowService:
                     "Материал не прошёл проверку качества и не отправлен как готовый файл."
                 )
                 for check in (generated.get("quality") or {}).get("checks", []):
-                    if check["code"] == "lesson_ready_practice" and not check["passed"]:
+                    if check["code"] in {"lesson_ready_practice", "lesson_title_focus"} and not check["passed"]:
                         warning = check["message"]
                         item_warnings.append(warning)
                         if warning not in warnings:

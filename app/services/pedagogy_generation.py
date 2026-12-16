@@ -5,7 +5,11 @@ from app.models.entities import GenerationRun
 from app.schemas.pedagogy import PedagogyGenerationRequest
 from app.schemas.retrieval import RetrievalRequest
 from app.services.catalog import CurriculumCatalogService
-from app.services.curriculum_resolver import CurriculumResolver
+from app.services.curriculum_resolver import (
+    CurriculumResolver,
+    same_topic_title,
+    verified_lesson_focus,
+)
 from app.services.generation_context import GroundedContextBuilder
 from app.services.pedagogy_provider import HttpPedagogyProvider, TemplatePedagogyProvider
 from app.services.pedagogy_quality import PedagogyQualityGate
@@ -89,9 +93,16 @@ class PedagogyGenerationService:
     async def generate(self, session: AsyncSession, request: PedagogyGenerationRequest) -> dict:
         topic = None; topic_card = None; retrieval = {"hits": [], "warnings": []}
         require_sources = _requires_explicit_sources(request)
+        focus = None
+        if request.artifact_type == "lesson" and not request.topic_id:
+            focus = verified_lesson_focus(
+                subject=request.subject, grade=request.grade, level=request.level,
+                title=request.topic,
+            )
         if request.artifact_type not in {"idea_enhancement", "informational"}:
             topic = await self.resolver.resolve_topic(
-                session, topic_id=request.topic_id, topic_text=request.topic,
+                session, topic_id=request.topic_id,
+                topic_text=focus["curriculum_topic"] if focus else request.topic,
                 subject=request.subject, grade=request.grade, level=request.level,
             )
             topic_card = await self.catalog.get_topic_card(session, topic.id)
@@ -166,6 +177,8 @@ class PedagogyGenerationService:
         context = self.context_builder.build(
             request, topic_card, retrieval, web_retrieval=web_retrieval
         )
+        if focus:
+            context["lesson_focus"] = focus
         prompt_hash = self.context_builder.prompt_hash(context)
 
         if request.dry_run:
@@ -233,6 +246,17 @@ class PedagogyGenerationService:
             topic_card, context["source_manifest"],
             require_sources=require_sources,
         )
+
+        if focus:
+            correct_title = same_topic_title(bundle["teacher"]["title"], focus["title"])
+            quality["checks"].append({
+                "code": "lesson_title_focus", "passed": correct_title, "severity": "error",
+                "message": (
+                    "Тема урока сохранена." if correct_title else
+                    f"Вместо запрошенной темы «{focus['title']}» получен другой заголовок."
+                ),
+            })
+            quality["passed"] = quality["passed"] and correct_title
 
         run_id = None
         if request.save_run:

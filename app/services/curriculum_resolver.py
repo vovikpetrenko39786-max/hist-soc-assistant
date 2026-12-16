@@ -17,6 +17,23 @@ def _norm(text: str) -> str:
     return " ".join(re.findall(r"[^\W_]+", text.casefold().replace("ё", "е")))
 
 
+def verified_lesson_focus(*, subject, grade, level, title) -> dict[str, str] | None:
+    """Only vetted curricular links; do not broaden title matching or change level."""
+    if (
+        (str(subject).upper(), grade, level) == ("SOCIAL_STUDIES", 10, "basic")
+        and _norm(title or "") == "социальные институты"
+    ):
+        return {
+            "title": "Социальные институты",
+            "curriculum_topic": "Общество как система. Человек в системе социальных взаимодействий",
+        }
+    return None
+
+
+def same_topic_title(left: str, right: str) -> bool:
+    return bool(_norm(left)) and _norm(left) == _norm(right)
+
+
 def _match_rank(query: str, title: str, aliases: list) -> int:
     labels = {_norm(title), *(_norm(alias) for alias in aliases if isinstance(alias, str))}
     if query in labels:

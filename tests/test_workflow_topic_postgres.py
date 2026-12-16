@@ -253,3 +253,73 @@ def test_digital_state_reuses_seeded_source_and_separates_word_versions(tmp_path
             assert len(file_ids) == 4
 
     asyncio.run(verify())
+
+
+def test_basic_social_institutions_preserves_focus_and_defaults_to_docx(tmp_path, monkeypatch):
+    focus = "Социальные институты"
+    broad = "Общество как система. Человек в системе социальных взаимодействий"
+    prompt = "Закрылась одна школа, детей перевели в соседнюю. Исчез ли институт образования?"
+    key = "Нет. Закрылась организация, но роли учителя и ученика и правила обучения сохранились."
+    message = (
+        "10 класс, обществознание, базовый уровень, весь класс. "
+        "Сделай конспект на 45 минут по теме „Социальные институты“."
+    )
+    generate = TemplatePedagogyProvider.generate
+    use_correct_title = False
+
+    async def synthetic_provider(self, context):
+        assert context["topic_card"]["topic"]["title"] == broad
+        assert context["lesson_focus"] == {"title": focus, "curriculum_topic": broad}
+        bundle = await generate(self, context)
+        if use_correct_title:
+            bundle["teacher"]["title"] = focus
+        bundle["teacher"]["timeline"][3]["practice_tasks"] = [
+            {"prompt": prompt, "expected_answer": key}
+        ]
+        return bundle
+
+    async def run():
+        nonlocal use_correct_title
+        monkeypatch.setattr(TemplatePedagogyProvider, "generate", synthetic_provider)
+        async with curriculum_test_db(tmp_path, monkeypatch) as sessions, AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test.invalid"
+        ) as client:
+            payload = {"message": message, "allow_web_fallback": False}
+            wrong = await client.post("/api/v1/assistant", json=payload)
+            wrong.raise_for_status()
+            item, = wrong.json()["results"]
+            assert item["status"] == "quality_failed", item["warnings"]
+            assert not item["files"] and not list(tmp_path.iterdir())
+            assert any(focus in w for w in wrong.json()["warnings"])
+
+            use_correct_title = True
+            ready = await client.post("/api/v1/assistant", json=payload)
+            ready.raise_for_status()
+            data = ready.json()
+            assert data["plan"]["topic"] == focus
+            assert data["plan"]["formats"] == ["docx"]
+            assert data["plan"]["duration_minutes"] == 45
+            item, = data["results"]
+            assert item["status"] == "generated", item["warnings"]
+            file, = item["files"]
+            output = await client.get(file["download_path"])
+            output.raise_for_status()
+            doc = Document(io.BytesIO(output.content))
+            assert doc.paragraphs[0].text == focus
+            assert "Задание: " + prompt in [p.text for p in doc.paragraphs]
+            assert "Ожидаемый ответ: " + key in [p.text for p in doc.paragraphs]
+            async with sessions() as session:
+                run = await session.get(GenerationRun, uuid.UUID(item["run_id"]))
+                card = await session.get(Topic, run.topic_id)
+                assert card.title == broad
+                assert run.output_json["teacher"]["title"] == focus
+
+            text_only = await client.post("/api/v1/assistant", json={
+                **payload, "message": message + " Только текстом.", "default_formats": ["pdf"]
+            })
+            text_only.raise_for_status()
+            assert text_only.json()["plan"]["formats"] == []
+            assert text_only.json()["status"] == "completed"
+            assert all(not x["files"] for x in text_only.json()["results"])
+
+    asyncio.run(run())
