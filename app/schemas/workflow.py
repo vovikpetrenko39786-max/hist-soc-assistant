@@ -39,6 +39,7 @@ class WorkflowPlan(BaseModel):
     template_name: str = "school_clean"
     strict_source: bool = False
     source_key: str | None = None
+    oge17: bool = False
     assessment_task_count: int | None = None
     assessment_max_points: int | None = None
     knowledge_policy: Literal[

@@ -11,6 +11,7 @@ from app.services.curriculum_resolver import (
     verified_lesson_focus,
 )
 from app.services.generation_context import GroundedContextBuilder
+from app.services.oge17_readiness import prepare_oge17
 from app.services.pedagogy_provider import HttpPedagogyProvider, TemplatePedagogyProvider
 from app.services.pedagogy_quality import PedagogyQualityGate
 from app.services.retrieval import RetrievalService
@@ -241,10 +242,15 @@ class PedagogyGenerationService:
                 },
                 "student": None,
             }
+        if request.artifact_type == "assessment" and request.assessment and request.assessment.oge17:
+            bundle, oge17_ready = prepare_oge17(bundle, context["source_manifest"], request.assessment)
+        else:
+            oge17_ready = None
+
         quality = self.quality_gate.evaluate(
             request.artifact_type, bundle["teacher"], bundle.get("student"),
             topic_card, context["source_manifest"],
-            require_sources=require_sources,
+            require_sources=require_sources, oge17_ready=oge17_ready,
         )
 
         if focus:

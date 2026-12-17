@@ -53,6 +53,7 @@ def _student_from_teacher(artifact_type: str, teacher: dict) -> dict | None:
         for task in student.get("tasks", []):
             task["answer"] = None
             task["criteria"] = None
+            task.pop("oge17_explanations", None)
         student["common_errors_to_watch"] = []
 
     elif artifact_type == "worksheet":
@@ -60,6 +61,7 @@ def _student_from_teacher(artifact_type: str, teacher: dict) -> dict | None:
             for task in section.get("tasks", []):
                 task["answer"] = None
                 task["criteria"] = None
+                task.pop("oge17_explanations", None)
         student["teacher_key"] = []
 
     elif artifact_type == "homework":
@@ -98,6 +100,11 @@ class OpenAIResponsesPedagogyProvider:
             "Не добавляй рекламных или лишних вводных фраз. "
             "Для assessment формулируй реальные предметные задания, полноценные ответы и конкретные критерии, "
             "а не заглушки вроде 'ответ проверяется по смыслу'. "
+            "Если assessment.oge17=true, дай student_data с законченной ситуацией из источника, "
+            "попроси объяснить два преимущества или два последствия, поставь 2 балла за задание. "
+            "В oge17_explanations дай два разных объекта с source_phrase (точный отрывок из источника, "
+            "буквально включённый в student_data, не менее трёх слов) и benefit (конкретный результат). "
+            "Не подменяй объяснения определением и не добавляй неподтверждённых действий. "
             "Для worksheet делай задания, пригодные для печати и самостоятельной работы ученика. "
             "Для lesson соблюдай реалистичный тайминг и связку результат→деятельность→проверка. "
             "В practice_tasks у подходящего этапа дай минимум одно точное условие для ученика "

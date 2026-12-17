@@ -19,6 +19,7 @@ class AssessmentSpec(BaseModel):
         "mini_practice", "independent", "check", "control", "diagnostic", "exam_practice"
     ] = "check"
     include_scale: bool = True
+    oge17: bool = False
 
 
 class WorksheetSpec(BaseModel):
@@ -48,6 +49,11 @@ class SourceReference(BaseModel):
     quote_safe: bool = False
 
 
+class Oge17Explanation(BaseModel):
+    source_phrase: str
+    benefit: str
+
+
 class TaskItem(BaseModel):
     number: int
     instruction: str
@@ -57,6 +63,7 @@ class TaskItem(BaseModel):
     student_data: str | None = None
     answer: str | None = None
     criteria: str | None = None
+    oge17_explanations: list[Oge17Explanation] = Field(default_factory=list)
 
 
 class LessonTimelineStep(BaseModel):

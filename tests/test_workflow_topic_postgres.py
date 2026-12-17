@@ -165,7 +165,8 @@ def test_assistant_never_exports_another_curriculum_topic(tmp_path, monkeypatch)
     asyncio.run(run())
 
 
-def test_digital_state_reuses_seeded_source_and_separates_word_versions(tmp_path, monkeypatch):
+@pytest.mark.parametrize("case", ["ordinary", "template", "grounded", "changed", "stale"])
+def test_digital_state_reuses_seeded_source_and_separates_word_versions(tmp_path, monkeypatch, case):
     subject, topic = "SOCIAL_STUDIES", "Цифровое государство"
     key = "SYNTHETIC_OGE17_PUBLIC_FIXTURE"
     snippet = (
@@ -173,12 +174,39 @@ def test_digital_state_reuses_seeded_source_and_separates_word_versions(tmp_path
         "через портал района и видит дату его регистрации не выходя из дома. "
         "Для тех, кто не пользуется интернетом, приём в учреждении сохраняется."
     )
+    dated = "видит дату его регистрации"
+    revised = "получает уведомление об ответе"
+    if case in {"changed", "stale"}:
+        snippet = snippet.replace(dated, revised)
+    must_fail = case in {"template", "stale"}
+    exam = "" if case == "ordinary" else " в формате ОГЭ №17"
     request = {
         "message": f"9 класс, обществознание, {topic}. "
-        "Сделай проверочную в формате ОГЭ №17: 1 задание, максимум 2 балла. "
+        f"Сделай проверочную{exam}: 1 задание, максимум 2 балла. "
         "Две версии для учителя и ученика, в Word.",
         "allow_web_fallback": False,
     }
+
+    class SyntheticProvider(TemplatePedagogyProvider):
+        def _assessment(self, context):
+            bundle = super()._assessment(context)
+            hit, = [x for x in context["source_manifest"] if x["source_key"] == key]
+            task, = bundle["teacher"]["tasks"]
+            task.update(
+                instruction="Объясните два преимущества портала для жителя.",
+                student_data=hit["snippet"],
+                oge17_explanations=[
+                    {"source_phrase": "подаёт заявление через портал района",
+                     "benefit": "не нужно ехать в учреждение"},
+                    {"source_phrase": revised if case == "changed" else dated,
+                     "benefit": ("можно узнать об ответе без звонка" if case == "changed"
+                                 else "можно убедиться, что заявление зарегистрировано")},
+                ],
+            )
+            return bundle
+
+    if case in {"grounded", "changed", "stale"}:
+        monkeypatch.setattr(pedagogy_generation, "TemplatePedagogyProvider", SyntheticProvider)
 
     def text_from_docx(content):
         doc = Document(io.BytesIO(content))
@@ -220,6 +248,20 @@ def test_digital_state_reuses_seeded_source_and_separates_word_versions(tmp_path
                     response.raise_for_status()
                     payload = response.json()
                     item, = payload["results"]
+                    assert payload["plan"]["oge17"] is (case != "ordinary")
+                    if must_fail:
+                        assert item["status"] == "quality_failed"
+                        assert item["files"] == []
+                        render = await client.post("/api/v1/outputs/render", json={
+                            "generation_run_id": item["run_id"], "audience": "teacher",
+                            "formats": ["docx"],
+                        })
+                        assert render.status_code == 400
+                        async with sessions() as session:
+                            run = await session.get(GenerationRun, uuid.UUID(item["run_id"]))
+                            hit, = [x for x in run.source_manifest if x["source_key"] == key]
+                            assert (revised if case == "stale" else dated) in hit["snippet"]
+                        continue
                     assert payload["status"] == "completed", item["warnings"]
                     assert item["status"] == "generated"
                     assert payload["plan"]["assessment_task_count"] == 1
@@ -238,19 +280,26 @@ def test_digital_state_reuses_seeded_source_and_separates_word_versions(tmp_path
                     run = await session.get(GenerationRun, uuid.UUID(item["run_id"]))
                     hit, = [x for x in run.source_manifest if x["source_key"] == key]
                     assert hit["page_print_start"] == 7
-                    assert "видит дату его регистрации" in hit["snippet"]
+                    assert (revised if case == "changed" else dated) in hit["snippet"]
                     teacher, = run.output_json["teacher"]["tasks"]
                     student, = run.output_json["student"]["tasks"]
                     assert teacher["instruction"] == student["instruction"]
                     assert teacher["points"] == student["points"] == 2
                     assert student["answer"] is None and student["criteria"] is None
+                    if case != "ordinary":
+                        assert "oge17_explanations" not in student
+                        assert snippet in docs["student"]
+                        assert all(f"{points} {word}" in docs["teacher"] for points, word in
+                                   ((2, "балла"), (1, "балл"), (0, "баллов")))
+                        if case == "changed":
+                            assert dated not in docs["teacher"] and revised in teacher["answer"]
                     assert teacher["answer"] in docs["teacher"]
                     assert teacher["criteria"] in docs["teacher"]
                     assert teacher["answer"] not in docs["student"]
                     assert teacher["criteria"] not in docs["student"]
                     assert all(topic in doc for doc in docs.values())
-            assert len(run_ids) == 2
-            assert len(file_ids) == 4
+            assert len(run_ids) == (0 if must_fail else 2)
+            assert len(file_ids) == (0 if must_fail else 4)
 
     asyncio.run(verify())
 

@@ -240,6 +240,13 @@ class NaturalLanguageParser:
             else:
                 artifact_types = ["idea_enhancement"]
 
+        oge17 = grade == 9 and subject == "SOCIAL_STUDIES" and bool(re.search(
+            r"\bогэ\s*(?:(?:задание|задания|заданию)\s*)?№?\s*17\b|\bзадани[еяю]\s*№?\s*17\s+огэ\b",
+            low,
+        ))
+        if oge17 and "assessment" not in artifact_types and "informational" not in artifact_types:
+            artifact_types.append("assessment")
+
         # Audience.
         both = any(x in low for x in (
             "две версии", "двух версиях", "учитель и ученик",
@@ -333,8 +340,9 @@ class NaturalLanguageParser:
             template_name=request.template_name,
             strict_source=strict_source,
             source_key=None,
-            assessment_task_count=assessment_task_count,
-            assessment_max_points=assessment_max_points,
+            oge17=oge17,
+            assessment_task_count=(assessment_task_count or 1) if oge17 else assessment_task_count,
+            assessment_max_points=(assessment_max_points or 2) if oge17 else assessment_max_points,
             knowledge_policy=knowledge_policy,
             web_fallback_allowed=web_allowed,
             parser_confidence=round(confidence, 3),
@@ -472,6 +480,9 @@ class NaturalLanguageWorkflowService:
                 assessment = AssessmentSpec(
                     task_count=plan.assessment_task_count or 6,
                     max_points=plan.assessment_max_points or 20,
+                    oge17=plan.oge17,
+                    include_scale=not plan.oge17,
+                    assessment_type="exam_practice" if plan.oge17 else "check",
                 )
 
             ped_request = PedagogyGenerationRequest(

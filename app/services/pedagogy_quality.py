@@ -64,7 +64,7 @@ def _practice_check(lesson: LessonArtifact) -> dict:
 
 
 class PedagogyQualityGate:
-    def evaluate(self, artifact_type, teacher, student, topic_card, manifest, *, require_sources=False):
+    def evaluate(self, artifact_type, teacher, student, topic_card, manifest, *, require_sources=False, oge17_ready=None):
         if artifact_type == "lesson":
             payload = dict(teacher); payload.pop("artifact_type", None)
             lesson = LessonArtifact.model_validate(payload)
@@ -93,6 +93,12 @@ class PedagogyQualityGate:
             )
 
         if artifact_type == "assessment":
+            if oge17_ready is not None:
+                add("oge17_ready", oge17_ready, (
+                    "ОГЭ №17: проверена структура условия и ключа 2/1/0."
+                    if oge17_ready else
+                    "ОГЭ №17: нужны конкретная ситуация из источника, запрос двух объяснений и два разных обоснованных примера для ключа."
+                ))
             tasks = teacher.get("tasks", []); points = sum(int(x.get("points", 0)) for x in tasks)
             add("has_tasks", bool(tasks), "Есть задания.")
             add("points_match", points == teacher.get("max_points"), f"Сумма баллов {points}; максимум {teacher.get('max_points')}.")
