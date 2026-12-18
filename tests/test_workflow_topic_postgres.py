@@ -372,3 +372,95 @@ def test_basic_social_institutions_preserves_focus_and_defaults_to_docx(tmp_path
             assert all(not x["files"] for x in text_only.json()["results"])
 
     asyncio.run(run())
+
+
+def test_substitute_lesson_requires_readable_script_and_timed_writing(tmp_path, monkeypatch):
+    focus = "Социальные институты"
+    transition = "Теперь вернёмся к нашей закрытой школе."
+    note = "Школа — организация. Образование — социальный институт."
+    question = "Что сохранилось, когда школу закрыли?"
+    answer = "Сохранились роли учителей и учеников и правила обучения."
+    generate = TemplatePedagogyProvider.generate
+    condition = "outline"
+
+    def stage(minutes, name, phase, speech, talk, *, bridge="", notebook=(), write=0, tasks=()):
+        return {
+            "minutes": minutes, "stage": name,
+            "teacher_action": "Попросите сравнить ситуацию с выводом класса.",
+            "student_action": "Обсуждают пример, называют конкретное действие и поясняют свою мысль.",
+            "evidence_of_learning": "Ученик называет роли или правила, которые сохранились.",
+            "practice_tasks": list(tasks),
+            "delivery": {
+                "phase": phase, "narration": speech, "transition": bridge,
+                "speaking_minutes": talk, "notebook_lines": list(notebook),
+                "writing_minutes": write, "interaction_minutes": minutes - talk - write,
+            },
+        }
+
+    async def fixture(self, context):
+        assert context["require_lesson_delivery"] is True
+        bundle = await generate(self, context)
+        task = {"prompt": question, "expected_answer": answer}
+        teacher = bundle["teacher"]
+        teacher.update(title=focus, notebook=[], timeline=[
+            stage(3, "Начало", "activity", "Представьте, что нашу школу закрыли.", 1),
+            stage(10, "Роли и правила", "explanation",
+                  "Ученик приходит на урок не случайно: есть расписание, учитель и правила проверки. "
+                  "Такие устойчивые правила и роли помогают обществу учить детей из года в год.",
+                  1, notebook=("Роли и правила сохраняются дольше отдельных организаций.",), write=2),
+            stage(10, "Институт и организация", "explanation",
+                  "Школа — конкретная организация. У неё есть адрес и сотрудники. "
+                  "А социальный институт — это устойчивый способ, которым общество решает общую задачу. "
+                  "Другие школы продолжат учить детей.",
+                  1, bridge=transition, notebook=(note,), write=2),
+            stage(17, "Проверка на другом примере", "activity",
+                  "Закрылся один рынок. Обсудите в парах, что при этом не исчезло.", 1,
+                  tasks=({"prompt": "Почему закрытие рынка не отменяет торговлю?",
+                          "expected_answer": "Другие площадки продолжают обмен, сохраняются роли и правила."},)),
+            stage(5, "Итог", "conclusion", "Вернёмся к вопросу в начале урока.", 1, tasks=(task,)),
+        ])
+        if condition == "outline":
+            for step in teacher["timeline"]:
+                step.pop("delivery")
+        elif condition == "writing":
+            plan = teacher["timeline"][2]["delivery"]
+            plan["notebook_lines"] = ["Слишком длинная запись для урока. " * 8]
+        elif condition == "duration":
+            teacher["duration_minutes"] = 46
+            teacher["timeline"][0]["minutes"] = 4
+            teacher["timeline"][0]["delivery"]["interaction_minutes"] += 1
+        elif condition == "no_conclusion":
+            teacher["timeline"][-1]["delivery"]["phase"] = "activity"
+        return bundle
+
+    async def run():
+        nonlocal condition
+        monkeypatch.setattr(TemplatePedagogyProvider, "generate", fixture)
+        async with curriculum_test_db(tmp_path, monkeypatch), AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test.invalid"
+        ) as client:
+            payload = {"message": (
+                f"10 класс, обществознание, базовый уровень. Сделай конспект на 45 минут "
+                f"по теме «{focus}» для учителя на замену."
+            ), "allow_web_fallback": False}
+            for condition in ("outline", "writing", "duration", "no_conclusion"):
+                response = await client.post("/api/v1/assistant", json=payload)
+                response.raise_for_status()
+                item, = response.json()["results"]
+                assert item["status"] == "quality_failed", (condition, item["warnings"])
+                assert not item["files"] and not list(tmp_path.iterdir())
+            condition = "ready"
+            response = await client.post("/api/v1/assistant", json=payload)
+            response.raise_for_status()
+            item, = response.json()["results"]
+            assert item["status"] == "generated", item["warnings"]
+            file, = item["files"]
+            download = await client.get(file["download_path"])
+            download.raise_for_status()
+            doc = Document(io.BytesIO(download.content))
+            lines = [p.text for p in doc.paragraphs]
+            assert lines.index("Переход: " + transition) < lines.index(note)
+            assert "Речь: 1 мин. | Запись: 2 мин. | Работа и обсуждение: 7 мин." in lines
+            assert "Задание: " + question in lines and "Ожидаемый ответ: " + answer in lines
+
+    asyncio.run(run())

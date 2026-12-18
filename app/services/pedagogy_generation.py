@@ -11,6 +11,7 @@ from app.services.curriculum_resolver import (
     verified_lesson_focus,
 )
 from app.services.generation_context import GroundedContextBuilder
+from app.services.lesson_delivery import requests_substitute_lesson
 from app.services.oge17_readiness import prepare_oge17
 from app.services.pedagogy_provider import HttpPedagogyProvider, TemplatePedagogyProvider
 from app.services.pedagogy_quality import PedagogyQualityGate
@@ -180,6 +181,9 @@ class PedagogyGenerationService:
         )
         if focus:
             context["lesson_focus"] = focus
+        require_delivery = request.artifact_type == "lesson" and requests_substitute_lesson(request.request_text)
+        if require_delivery:
+            context["require_lesson_delivery"] = True
         prompt_hash = self.context_builder.prompt_hash(context)
 
         if request.dry_run:
@@ -250,8 +254,20 @@ class PedagogyGenerationService:
         quality = self.quality_gate.evaluate(
             request.artifact_type, bundle["teacher"], bundle.get("student"),
             topic_card, context["source_manifest"],
-            require_sources=require_sources, oge17_ready=oge17_ready,
+            require_sources=require_sources, oge17_ready=oge17_ready, require_delivery=require_delivery,
         )
+
+        if require_delivery:
+            correct_time = bundle["teacher"].get("duration_minutes") == request.duration_minutes
+            quality["checks"].append({
+                "code": "lesson_requested_duration", "passed": correct_time, "severity": "error",
+                "message": f"Конспект должен занимать запрошенные {request.duration_minutes} минут.",
+            })
+            if not correct_time:
+                quality["passed"] = False
+                quality["score"] = min(quality["score"], round(
+                    100 * sum(c["passed"] for c in quality["checks"]) / len(quality["checks"])
+                ))
 
         if focus:
             correct_title = same_topic_title(bundle["teacher"]["title"], focus["title"])

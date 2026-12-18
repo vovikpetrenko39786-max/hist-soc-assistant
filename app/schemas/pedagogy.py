@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from app.schemas.generation import LessonPracticeTask
+from app.schemas.generation import LessonDeliveryPlan, LessonPracticeTask
 
 
 ArtifactType = Literal["lesson", "assessment", "worksheet", "homework", "idea_enhancement", "informational"]
@@ -73,6 +73,7 @@ class LessonTimelineStep(BaseModel):
     student_action: str
     evidence_of_learning: str | None = None
     practice_tasks: list[LessonPracticeTask] = Field(default_factory=list)
+    delivery: LessonDeliveryPlan | None = None
 
 
 class LessonArtifact(BaseModel):

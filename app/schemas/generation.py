@@ -40,6 +40,16 @@ class LessonPracticeTask(BaseModel):
     expected_answer: str
 
 
+class LessonDeliveryPlan(BaseModel):
+    phase: Literal["explanation", "activity", "conclusion"]
+    narration: str
+    transition: str = ""
+    speaking_minutes: int = Field(ge=0, default=0)
+    notebook_lines: list[str] = Field(default_factory=list)
+    writing_minutes: int = Field(ge=0, default=0)
+    interaction_minutes: int = Field(ge=0, default=0)
+
+
 class LessonTimelineStep(BaseModel):
     minutes: int = Field(ge=1)
     stage: str
@@ -47,6 +57,7 @@ class LessonTimelineStep(BaseModel):
     student_action: str
     evidence_of_learning: str | None = None
     practice_tasks: list[LessonPracticeTask] = Field(default_factory=list)
+    delivery: LessonDeliveryPlan | None = None
 
 
 class SourceReference(BaseModel):

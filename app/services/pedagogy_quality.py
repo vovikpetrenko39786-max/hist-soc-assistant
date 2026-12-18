@@ -1,6 +1,7 @@
 import re
 
 from app.schemas.generation import LessonArtifact
+from app.services.lesson_delivery import delivery_checks
 from app.services.quality_gate import LessonQualityGate
 
 
@@ -64,16 +65,20 @@ def _practice_check(lesson: LessonArtifact) -> dict:
 
 
 class PedagogyQualityGate:
-    def evaluate(self, artifact_type, teacher, student, topic_card, manifest, *, require_sources=False, oge17_ready=None):
+    def evaluate(self, artifact_type, teacher, student, topic_card, manifest, *, require_sources=False, oge17_ready=None, require_delivery=False):
         if artifact_type == "lesson":
             payload = dict(teacher); payload.pop("artifact_type", None)
             lesson = LessonArtifact.model_validate(payload)
             report = LessonQualityGate().evaluate(lesson, topic_card or {}, manifest)
             practice = _practice_check(lesson)
             report["checks"].append(practice)
-            report["passed"] = report["passed"] and practice["passed"]
+            if require_delivery:
+                report["checks"].extend(delivery_checks(lesson))
+            report["passed"] = report["passed"] and all(
+                c["passed"] for c in report["checks"] if c["severity"] == "error"
+            )
             score = round(100 * sum(c["passed"] for c in report["checks"]) / len(report["checks"]))
-            report["score"] = min(report["score"], score) if not practice["passed"] else report["score"]
+            report["score"] = min(report["score"], score) if not report["passed"] else report["score"]
             return report
         checks = source_checks(teacher, manifest)
         def add(code, passed, message): checks.append({"code":code,"passed":bool(passed),"severity":"error","message":message})

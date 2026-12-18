@@ -220,6 +220,20 @@ class DocxArtifactRenderer:
             for cell in table.rows[0].cells:
                 _set_cell_margins(cell)
                 cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.TOP
+            if delivery := step.get("delivery"):
+                if audience == "teacher":
+                    doc.add_paragraph(
+                        f"Речь: {delivery['speaking_minutes']} мин. | "
+                        f"Запись: {delivery['writing_minutes']} мин. | "
+                        f"Работа и обсуждение: {delivery['interaction_minutes']} мин."
+                    )
+                    if delivery.get("transition"):
+                        doc.add_paragraph("Переход: " + delivery["transition"])
+                    if delivery.get("narration"):
+                        doc.add_paragraph("Сказать: " + delivery["narration"])
+                if delivery.get("notebook_lines"):
+                    doc.add_paragraph("В тетрадь:")
+                    self._bullet_list(doc, delivery["notebook_lines"])
             for task in step.get("practice_tasks") or []:
                 doc.add_paragraph("Задание: " + task["prompt"])
                 if audience == "teacher":
