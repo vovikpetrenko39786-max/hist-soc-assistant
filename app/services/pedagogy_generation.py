@@ -4,6 +4,7 @@ from app.core.config import get_settings
 from app.models.entities import GenerationRun
 from app.schemas.pedagogy import PedagogyGenerationRequest
 from app.schemas.retrieval import RetrievalRequest
+from app.services.board_assessment import prepare_board_assessment
 from app.services.catalog import CurriculumCatalogService
 from app.services.curriculum_resolver import (
     CurriculumResolver,
@@ -179,6 +180,8 @@ class PedagogyGenerationService:
         context = self.context_builder.build(
             request, topic_card, retrieval, web_retrieval=web_retrieval
         )
+        if request.artifact_type == "assessment" and request.assessment and request.assessment.board_only:
+            context["board_limit_minutes"] = min(request.duration_minutes or 40, 40)
         if focus:
             context["lesson_focus"] = focus
         require_delivery = request.artifact_type == "lesson" and requests_substitute_lesson(request.request_text)
@@ -251,10 +254,16 @@ class PedagogyGenerationService:
         else:
             oge17_ready = None
 
+        board_ready = None
+        if "board_limit_minutes" in context:
+            bundle, board_ready = prepare_board_assessment(
+                bundle, context["source_manifest"], context["board_limit_minutes"]
+            )
         quality = self.quality_gate.evaluate(
             request.artifact_type, bundle["teacher"], bundle.get("student"),
             topic_card, context["source_manifest"],
             require_sources=require_sources, oge17_ready=oge17_ready, require_delivery=require_delivery,
+            board_ready=board_ready,
         )
 
         if require_delivery:

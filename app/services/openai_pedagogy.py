@@ -50,6 +50,7 @@ def _student_from_teacher(artifact_type: str, teacher: dict) -> dict | None:
     student = deepcopy(teacher)
 
     if artifact_type == "assessment":
+        student.pop("board_plan", None)
         for task in student.get("tasks", []):
             task["answer"] = None
             task["criteria"] = None
@@ -105,6 +106,13 @@ class OpenAIResponsesPedagogyProvider:
             "В oge17_explanations дай два разных объекта с source_phrase (точный отрывок из источника, "
             "буквально включённый в student_data, не менее трёх слов) и benefit (конкретный результат). "
             "Не подменяй объяснения определением и не добавляй неподтверждённых действий. "
+            "Если задан board_limit_minutes, создай одно задание на сравнение, объяснение или обоснование. "
+            "В instruction кратко потребуй вывод и два факта, максимум 55 слов; student_data оставь null. "
+            "Не требуй раздатку, устройства или внешние материалы. time_minutes должен покрывать объяснение, "
+            "чтение, запись и сдачу, но не превышать board_limit_minutes. Максимум 3 балла. "
+            "В board_plan укажи source_locator с названием известного раздела, краткий conclusion, "
+            "два evidence, у каждого source_phrase из source_manifest и reasoning, и минуты этапов. "
+            "Если нужного текста нет, не выдумывай ссылки и доказательства. "
             "Для worksheet делай задания, пригодные для печати и самостоятельной работы ученика. "
             "Для lesson соблюдай реалистичный тайминг и связку результат→деятельность→проверка. "
             "В practice_tasks у подходящего этапа дай минимум одно точное условие для ученика "

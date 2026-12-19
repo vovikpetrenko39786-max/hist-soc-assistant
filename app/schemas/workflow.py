@@ -40,6 +40,7 @@ class WorkflowPlan(BaseModel):
     strict_source: bool = False
     source_key: str | None = None
     oge17: bool = False
+    board_only: bool = False
     assessment_task_count: int | None = None
     assessment_max_points: int | None = None
     knowledge_policy: Literal[
@@ -65,6 +66,8 @@ class WorkflowArtifactResult(BaseModel):
     status: str
     run_id: str | None = None
     quality_score: int | None = None
+    board_instruction: str | None = None
+    teacher_key: str | None = None
     files: list[WorkflowFile] = Field(default_factory=list)
     web_used: bool = False
     web_source_count: int = 0

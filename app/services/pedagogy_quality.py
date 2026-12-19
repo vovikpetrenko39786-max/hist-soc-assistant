@@ -65,7 +65,7 @@ def _practice_check(lesson: LessonArtifact) -> dict:
 
 
 class PedagogyQualityGate:
-    def evaluate(self, artifact_type, teacher, student, topic_card, manifest, *, require_sources=False, oge17_ready=None, require_delivery=False):
+    def evaluate(self, artifact_type, teacher, student, topic_card, manifest, *, require_sources=False, oge17_ready=None, require_delivery=False, board_ready=None):
         if artifact_type == "lesson":
             payload = dict(teacher); payload.pop("artifact_type", None)
             lesson = LessonArtifact.model_validate(payload)
@@ -98,6 +98,10 @@ class PedagogyQualityGate:
             )
 
         if artifact_type == "assessment":
+            if board_ready is not None:
+                add("board_assessment_ready", board_ready,
+                    "Для самостоятельной без раздатки нужны короткое задание на анализ, "
+                    "два разных подтверждения из доступного учебного текста, ключ и время на сдачу.")
             if oge17_ready is not None:
                 add("oge17_ready", oge17_ready, (
                     "ОГЭ №17: проверена структура условия и ключа 2/1/0."

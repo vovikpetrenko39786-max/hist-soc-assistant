@@ -15,6 +15,7 @@ from app.schemas.workflow import (
     ParsedArtifact,
     WorkflowPlan,
 )
+from app.services.board_assessment import board_result
 from app.services.curriculum_resolver import CurriculumResolutionError
 from app.services.output_service import OutputRenderError, OutputService
 from app.services.pedagogy_generation import PedagogyGenerationService
@@ -247,6 +248,14 @@ class NaturalLanguageParser:
         if oge17 and "assessment" not in artifact_types and "informational" not in artifact_types:
             artifact_types.append("assessment")
 
+        board_only = (
+            grade == 10 and subject == "HISTORY" and "assessment" in artifact_types
+            and "без раздат" in low and "учебник" in low and "тетрад" in low
+        )
+        if board_only:
+            artifact_types = ["assessment"]
+            duration_minutes = min(duration_minutes or 40, 40)
+
         # Audience.
         both = any(x in low for x in (
             "две версии", "двух версиях", "учитель и ученик",
@@ -278,7 +287,7 @@ class NaturalLanguageParser:
         text_only = any(marker in low for marker in (
             "только текстом", "без файла", "без файлов", "только в чате",
         ))
-        if text_only:
+        if text_only or board_only:
             formats = []
         elif not formats and request.default_formats:
             formats = list(request.default_formats)
@@ -341,6 +350,7 @@ class NaturalLanguageParser:
             strict_source=strict_source,
             source_key=None,
             oge17=oge17,
+            board_only=board_only,
             assessment_task_count=(assessment_task_count or 1) if oge17 else assessment_task_count,
             assessment_max_points=(assessment_max_points or 2) if oge17 else assessment_max_points,
             knowledge_policy=knowledge_policy,
@@ -478,10 +488,11 @@ class NaturalLanguageWorkflowService:
             assessment = None
             if item.artifact_type == "assessment":
                 assessment = AssessmentSpec(
-                    task_count=plan.assessment_task_count or 6,
-                    max_points=plan.assessment_max_points or 20,
+                    task_count=1 if plan.board_only else (plan.assessment_task_count or 6),
+                    max_points=3 if plan.board_only else (plan.assessment_max_points or 20),
                     oge17=plan.oge17,
-                    include_scale=not plan.oge17,
+                    board_only=plan.board_only,
+                    include_scale=not (plan.oge17 or plan.board_only),
                     assessment_type="exam_practice" if plan.oge17 else "check",
                 )
 
@@ -495,7 +506,7 @@ class NaturalLanguageWorkflowService:
                 audience=item.audience,
                 duration_minutes=(
                     plan.duration_minutes
-                    if item.artifact_type == "lesson"
+                    if item.artifact_type == "lesson" or plan.board_only
                     else None
                 ),
                 mode=plan.mode,
@@ -545,12 +556,16 @@ class NaturalLanguageWorkflowService:
                 continue
 
             files = []
+            board_text, teacher_key = None, None
+            if plan.board_only and generated.get("status") == "generated":
+                audience_key = "student_artifact" if item.audience == "student" else "teacher_artifact"
+                board_text, teacher_key = board_result(generated[audience_key], item.audience)
             if generated.get("status") == "quality_failed":
                 item_warnings.append(
                     "Материал не прошёл проверку качества и не отправлен как готовый файл."
                 )
                 for check in (generated.get("quality") or {}).get("checks", []):
-                    if check["code"] in {"lesson_ready_practice", "lesson_title_focus"} and not check["passed"]:
+                    if check["code"] in {"lesson_ready_practice", "lesson_title_focus", "board_assessment_ready"} and not check["passed"]:
                         warning = check["message"]
                         item_warnings.append(warning)
                         if warning not in warnings:
@@ -605,6 +620,8 @@ class NaturalLanguageWorkflowService:
                 "run_id": str(run_id) if run_id else None,
                 "quality_score": quality.get("score"),
                 "files": files,
+                "board_instruction": board_text,
+                "teacher_key": teacher_key,
                 "web_used": bool(web_info.get("performed")),
                 "web_source_count": len(web_info.get("sources", []) or []),
                 "web_sources": web_info.get("sources", [])[:8],
@@ -635,6 +652,8 @@ class NaturalLanguageWorkflowService:
             f"Стратегия знаний: {plan.knowledge_policy}."
         )
 
+        if plan.board_only and successful and not request.dry_run:
+            summary = "Самостоятельная по учебнику и тетради. Инструкция и ключ возвращаются текстом по выбранной аудитории."
         if only_clarifications:
             summary = " ".join(clarifications)
         else:

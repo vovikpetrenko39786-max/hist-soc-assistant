@@ -464,3 +464,103 @@ def test_substitute_lesson_requires_readable_script_and_timed_writing(tmp_path, 
             assert "Задание: " + question in lines and "Ожидаемый ответ: " + answer in lines
 
     asyncio.run(run())
+
+
+def test_board_assessment_without_handouts_uses_textbook_evidence(tmp_path, monkeypatch):
+    subject = "HISTORY"
+    topic = "Авторитарные и тоталитарные режимы. Фашизм и нацизм"
+    locator = "§6. Два вымышленных государства"
+    key = "SYNTHETIC_BOARD_HISTORY"
+    fact_a = "власти запретили все оппозиционные партии"
+    fact_b = "чиновники утверждали школьные программы и содержание газет"
+    instruction = (
+        "Сравните, что контролировала власть в двух вымышленных государствах. "
+        "Сделайте вывод в одном предложении и обоснуйте его двумя фактами из текста. "
+        "Поясните, как каждый факт подтверждает вывод."
+    )
+    conclusion = "Во втором государстве контроль выходил за пределы политики."
+    outcome = "template"
+    original = TemplatePedagogyProvider.generate
+
+    async def fixture(self, context):
+        assert context["board_limit_minutes"] == 40
+        assert any(hit["source_key"] == key for hit in context["source_manifest"]), context["source_manifest"]
+        result = await original(self, context)
+        if outcome == "template":
+            return result
+        teacher = result["teacher"]
+        teacher["time_minutes"] = 40
+        teacher["tasks"][0].update(instruction=instruction, student_data=None)
+        teacher["board_plan"] = {
+            "source_locator": locator,
+            "conclusion": conclusion,
+            "evidence": [
+                {"source_phrase": fact_a, "reasoning": "В первом случае власти ограничили политическую конкуренцию."},
+                {"source_phrase": fact_b, "reasoning": "Во втором контроль коснулся образования и информации."},
+            ],
+            "explain_minutes": 4, "read_minutes": 10, "write_minutes": 23, "collect_minutes": 3,
+        }
+        if outcome == "lookup":
+            teacher["tasks"][0]["instruction"] = "Выпишите определения из учебника."
+        elif outcome == "unsupported":
+            teacher["board_plan"]["evidence"][1]["source_phrase"] = "совет утвердил все религиозные обряды"
+        elif outcome == "overrun":
+            teacher["board_plan"]["write_minutes"] = 25
+            teacher["time_minutes"] = 42
+        return result
+
+    async def run():
+        nonlocal outcome
+        monkeypatch.setattr(TemplatePedagogyProvider, "generate", fixture)
+        async with curriculum_test_db(tmp_path, monkeypatch) as sessions, AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test.invalid"
+        ) as client:
+            async with sessions() as session:
+                card = await CurriculumResolver().resolve_topic(
+                    session, topic_text=topic, subject=subject, grade=10, level="basic"
+                )
+                source = Source(source_key=key, title="Условный учебный текст",
+                                source_type="textbook", status="primary", origin="synthetic_test",
+                                subject=subject, grade=10, level="basic", has_text_layer=True, page_count=1)
+                session.add(source)
+                await session.flush()
+                session.add_all([
+                    TopicSource(topic_id=card.id, source_id=source.id, source_role="textbook"),
+                    SourceChunk(source_id=source.id, chunk_index=0, section=locator,
+                                text=f"{topic}. В государстве А {fact_a}. В государстве Б {fact_b}.", page_pdf=1),
+                ])
+                await session.commit()
+
+            payload = {"message": (
+                f"10 класс, история, базовый уровень. Тема: «{topic}». "
+                "Самостоятельная работа на 40 минут по §6: учебник и тетрадь, без раздатки."
+            ), "default_formats": ["docx"], "allow_web_fallback": False}
+            for outcome in ("template", "lookup", "unsupported", "overrun", "ready"):
+                response = await client.post("/api/v1/assistant", json=payload)
+                response.raise_for_status()
+                result = response.json()
+                assert result["plan"]["board_only"] and not result["plan"]["formats"]
+                item, = result["results"]
+                assert not item["files"] and not list(tmp_path.iterdir())
+                if outcome != "ready":
+                    assert item["status"] == "quality_failed", (outcome, item)
+                    assert item.get("teacher_key") is None
+                else:
+                    assert item["status"] == "generated", item
+                    assert instruction in item["board_instruction"] and locator in item["board_instruction"]
+                    assert conclusion not in item["board_instruction"]
+                    assert "40 мин." in item["teacher_key"] and "До 3 баллов" in item["teacher_key"]
+                    assert fact_a in item["teacher_key"] and fact_b in item["teacher_key"]
+                    async with sessions() as session:
+                        record = await session.get(GenerationRun, uuid.UUID(item["run_id"]))
+                        assert "board_plan" not in record.output_json["student"]
+                        assert record.output_json["student"]["tasks"][0]["answer"] is None
+            pupil = await client.post("/api/v1/assistant", json={
+                **payload, "message": payload["message"] + " Только для ученика."
+            })
+            pupil.raise_for_status()
+            item, = pupil.json()["results"]
+            assert item["status"] == "generated" and instruction in item["board_instruction"]
+            assert item.get("teacher_key") is None
+
+    asyncio.run(run())

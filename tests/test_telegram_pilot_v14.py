@@ -26,3 +26,28 @@ def test_assessment_button_forces_two_versions():
 
 def test_exam_button_requests_official_fipi():
     assert "ФИПИ" in BUTTON_PREFIXES["🎓 ОГЭ / ЕГЭ"]
+
+
+def test_board_instruction_and_key_are_separate_and_key_requires_private_chat():
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from telegram_bot.main import send_workflow_result
+
+    async def verify():
+        payload = {"results": [{
+            "board_instruction": "Короткое условие.",
+            "teacher_key": "Служебный ключ.",
+            "files": [],
+        }]}
+        for chat_type in ("group", "private"):
+            message = SimpleNamespace(chat=SimpleNamespace(type=chat_type), answer=AsyncMock(),
+                                      answer_document=AsyncMock())
+            await send_workflow_result(message, payload, SimpleNamespace(update_data=AsyncMock()))
+            lines = [call.args[0] for call in message.answer.await_args_list]
+            assert lines[1] == "Для доски\n\nКороткое условие."
+            assert ("Только для учителя\n\nСлужебный ключ." in lines) == (chat_type == "private")
+            message.answer_document.assert_not_awaited()
+
+    asyncio.run(verify())

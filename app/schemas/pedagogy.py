@@ -20,6 +20,7 @@ class AssessmentSpec(BaseModel):
     ] = "check"
     include_scale: bool = True
     oge17: bool = False
+    board_only: bool = False
 
 
 class WorksheetSpec(BaseModel):
@@ -98,12 +99,28 @@ class LessonArtifact(BaseModel):
     source_references: list[SourceReference] = Field(default_factory=list)
 
 
+class BoardEvidence(BaseModel):
+    source_phrase: str = Field(max_length=220)
+    reasoning: str = Field(max_length=380)
+
+
+class BoardAssessmentPlan(BaseModel):
+    source_locator: str = Field(max_length=220)
+    conclusion: str = Field(max_length=380)
+    evidence: list[BoardEvidence] = Field(min_length=2, max_length=2)
+    explain_minutes: int = Field(ge=1)
+    read_minutes: int = Field(ge=1)
+    write_minutes: int = Field(ge=1)
+    collect_minutes: int = Field(ge=1)
+
+
 class AssessmentArtifact(BaseModel):
     artifact_type: Literal["assessment"] = "assessment"
     title: str
     grade: int
     subject: str
     assessment_type: str
+    board_plan: BoardAssessmentPlan | None = None
     time_minutes: int
     instructions: str
     tasks: list[TaskItem]

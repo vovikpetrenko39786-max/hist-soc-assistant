@@ -58,6 +58,11 @@ async def send_workflow_result(message: Message, result: dict, state: FSMContext
     await message.answer("\n".join(lines), reply_markup=main_keyboard())
 
     for item in result.get("results", []):
+        if instruction := item.get("board_instruction"):
+            await message.answer("Для доски\n\n" + instruction, parse_mode=None)
+        if key := item.get("teacher_key"):
+            if message.chat.type == "private":
+                await message.answer("Только для учителя\n\n" + key, parse_mode=None)
         for file in item.get("files", []):
             path = None
             try:
